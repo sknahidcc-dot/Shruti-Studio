@@ -1,6 +1,7 @@
 package com.example.data.ai
 
 import android.util.Log
+import com.example.appcheck.isFirebaseReady
 import com.example.data.audio.WavEncoder
 import com.example.domain.model.AiTranscribeMode
 import com.example.domain.model.AudioTrackInfo
@@ -165,6 +166,7 @@ class StudioAiRepository {
         mode: AiTranscribeMode,
         onProgress: (String) -> Unit,
     ): List<SrtCue> = withContext(Dispatchers.IO) {
+        ensureFirebaseReady()
         val file = File(track.localPath)
         if (!file.exists()) {
             throw IllegalStateException("অডিও ফাইলটি খুঁজে পাওয়া যায়নি। আবার ইমপোর্ট করুন।")
@@ -245,6 +247,7 @@ class StudioAiRepository {
         audioDurationMs: Long,
         onProgress: (String) -> Unit,
     ): List<SrtCue> {
+        ensureFirebaseReady()
         if (cues.isEmpty()) return emptyList()
         val inputJson = SrtEngine.toJson(cues)
 
@@ -284,6 +287,7 @@ class StudioAiRepository {
         style: StoryStyle,
         onChunk: (String) -> Unit,
     ): String {
+        ensureFirebaseReady()
         val prompt = """
             Rewrite the following text into a natural, captivating Bengali storytelling narration script (শুধু বাংলায় বর্ণনা).
             Target mood: ${style.labelBn} — ${style.directorNote}
@@ -326,6 +330,7 @@ class StudioAiRepository {
         voice: VoicePersona,
         style: StoryStyle,
     ): ByteArray {
+        ensureFirebaseReady()
         val ttsConfig = generationConfig {
             responseModalities = listOf(ResponseModality.AUDIO)
             speechConfig = SpeechConfig(voice = Voice(voice.id))
@@ -400,6 +405,14 @@ class StudioAiRepository {
             throw IllegalStateException("অডিওতে কোনো স্পষ্ট কথা শনাক্ত করা যায়নি।")
         }
         return SrtEngine.renumber(rawCues)
+    }
+
+    private fun ensureFirebaseReady() {
+        if (!isFirebaseReady()) {
+            throw IllegalStateException(
+                "এই APK-তে Firebase কনফিগারেশন (app/google-services.json) নেই। GitHub Secrets-এ GOOGLE_SERVICES_JSON যুক্ত করে APK পুনরায় বিল্ড করুন অথবা AI Studio থেকে সরাসরি চালান।"
+            )
+        }
     }
 
     private fun normalizeAudioMime(mime: String, extension: String): String {
