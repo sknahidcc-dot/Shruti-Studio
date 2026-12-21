@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.domain.model.GeneratedVoiceClip
 import com.example.domain.model.SavedProject
 import kotlinx.coroutines.flow.Flow
@@ -39,6 +41,7 @@ data class VoiceClipEntity(
     val filePath: String,
     val durationMs: Long,
     val createdAtMs: Long,
+    val srtJson: String = "",
 )
 
 @Dao
@@ -64,7 +67,7 @@ interface StudioDao {
 
 @Database(
     entities = [ProjectEntity::class, VoiceClipEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class StudioDatabase : RoomDatabase() {
@@ -74,13 +77,22 @@ abstract class StudioDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: StudioDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE voice_clips ADD COLUMN srtJson TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): StudioDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     StudioDatabase::class.java,
                     "shroti_studio.db",
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
     }
 }
@@ -133,6 +145,7 @@ class LocalStudioRepository(private val dao: StudioDao) {
                     filePath = it.filePath,
                     durationMs = it.durationMs,
                     createdAtMs = it.createdAtMs,
+                    srtJson = it.srtJson,
                 )
             }
         }
@@ -149,6 +162,7 @@ class LocalStudioRepository(private val dao: StudioDao) {
                 filePath = clip.filePath,
                 durationMs = clip.durationMs,
                 createdAtMs = clip.createdAtMs,
+                srtJson = clip.srtJson,
             )
         )
 

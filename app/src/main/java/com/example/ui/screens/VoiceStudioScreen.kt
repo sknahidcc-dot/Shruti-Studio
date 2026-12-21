@@ -60,9 +60,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.domain.model.AiTaskState
+import com.example.domain.model.EmotionIntensity
 import com.example.domain.model.GeneratedVoiceClip
 import com.example.domain.model.StoryStyle
 import com.example.domain.model.VoiceCatalog
+import com.example.domain.model.VoiceMode
 import com.example.domain.model.VoicePersona
 import com.example.domain.srt.SrtEngine
 import com.example.ui.StudioUiState
@@ -83,6 +85,8 @@ import com.example.ui.theme.WaveformTealDim
 @Composable
 fun VoiceStudioScreen(
     uiState: StudioUiState,
+    activeTtsModelLabel: String,
+    activeAccountLabel: String,
     isClipPlaying: Boolean,
     clipPositionMs: Long,
     clipDurationMs: Long,
@@ -91,10 +95,16 @@ fun VoiceStudioScreen(
     onImportFromSrt: () -> Unit,
     onEnhanceScript: () -> Unit,
     onSelectVoice: (VoicePersona) -> Unit,
+    onSelectVoiceMode: (VoiceMode) -> Unit,
+    onAssignSpeakerVoice: (speaker: String, persona: VoicePersona) -> Unit,
     onSelectStyle: (StoryStyle) -> Unit,
+    onSelectIntensity: (EmotionIntensity) -> Unit,
     onGenerateVoice: () -> Unit,
+    onGenerateCreatorPack: () -> Unit,
+    onOpenChat: () -> Unit,
     onPlayClip: (GeneratedVoiceClip) -> Unit,
-    onExportClip: (GeneratedVoiceClip) -> Unit,
+    onExportClipMp3: (GeneratedVoiceClip) -> Unit,
+    onExportClipSrt: (GeneratedVoiceClip) -> Unit,
     onShareClip: (GeneratedVoiceClip) -> Unit,
     onOpenClipInEditor: (GeneratedVoiceClip) -> Unit,
     onDismissVoiceBanner: () -> Unit,
@@ -126,13 +136,13 @@ fun VoiceStudioScreen(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(126.dp)
+                            .height(164.dp)
                             .clip(RoundedCornerShape(20.dp)),
                     )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(126.dp)
+                            .height(164.dp)
                             .background(
                                 Brush.horizontalGradient(
                                     colors = listOf(Color(0xE60E1116), Color(0x990E1116))
@@ -143,7 +153,7 @@ fun VoiceStudioScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -151,16 +161,99 @@ fun VoiceStudioScreen(
                         ) {
                             Icon(Icons.Rounded.RecordVoiceOver, null, tint = SignalAmber, modifier = Modifier.size(22.dp))
                             Text(
-                                text = "স্টোরিটেলিং ভয়েস স্টুডিও",
+                                text = "ইমোশনাল ভয়েস + SRT স্টুডিও",
                                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
                         }
                         Text(
-                            text = "যেকোনো বাংলা গল্প বা টেক্সট লিখুন—AI সেটিকে স্বাভাবিক, আবেগপূর্ণ গল্প বলার কণ্ঠে রূপান্তর করবে।",
+                            text = "গল্প বা ডায়ালগ লিখুন—এক ক্লিকেই আবেগপূর্ণ MP3 অডিও ও নিখুঁতভাবে সিঙ্ক করা SRT ফাইল পেয়ে যাবেন।",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = SignalAmberDim,
+                            ) {
+                                Text(
+                                    text = "মডেল: $activeTtsModelLabel",
+                                    style = TimecodeTextStyle.copy(fontSize = 10.sp),
+                                    color = SignalAmber,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = WaveformTealDim,
+                            ) {
+                                Text(
+                                    text = activeAccountLabel,
+                                    style = TimecodeTextStyle.copy(fontSize = 10.sp),
+                                    color = WaveformTeal,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        OutlinedButton(
+                            onClick = onOpenChat,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.7f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = WaveformTeal),
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("voice_open_chat_button"),
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("AI চ্যাটে গল্প/ডায়ালগ লিখুন")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Voice Mode Toggle (Solo Story vs Audio Drama Multi-Character)
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                VoiceMode.entries.forEach { mode ->
+                    val selected = uiState.voiceMode == mode
+                    Surface(
+                        onClick = { onSelectVoiceMode(mode) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) SignalAmberDim else StudioSurface,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) SignalAmber else StudioBorder,
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("voice_mode_${mode.name.lowercase()}"),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = mode.labelBn,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                ),
+                                color = if (selected) SignalAmber else MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -198,7 +291,7 @@ fun VoiceStudioScreen(
                     OutlinedTextField(
                         value = uiState.storyTitle,
                         onValueChange = onTitleChange,
-                        label = { Text("শিরোনাম (ঐচ্ছিক)") },
+                        label = { Text("শিরোনাম (ফাইলের নাম)") },
                         placeholder = { Text("যেমন: এক বৃষ্টির রাতের গল্প") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -213,12 +306,26 @@ fun VoiceStudioScreen(
                     OutlinedTextField(
                         value = uiState.storyScript,
                         onValueChange = onScriptChange,
-                        label = { Text("গল্পের টেক্সট লিখুন বা পেস্ট করুন") },
+                        label = {
+                            Text(
+                                if (uiState.voiceMode == VoiceMode.DRAMA) {
+                                    "চরিত্র: সংলাপ আকারে লিখুন (Audio Drama)"
+                                } else {
+                                    "গল্পের টেক্সট লিখুন বা পেস্ট করুন (বড় গল্পও সাপোর্ট করে)"
+                                }
+                            )
+                        },
                         placeholder = {
-                            Text("অন্ধকার রাত নেমে এসেছে। জানালার বাইরে টুপটাপ বৃষ্টি পড়ছে...")
+                            Text(
+                                if (uiState.voiceMode == VoiceMode.DRAMA) {
+                                    "বর্ণনাকারী: রাত তখন গভীর।\nরফিক: কে ওখানে?\nনাজমা: আমি, দরজা খোলো!"
+                                } else {
+                                    "অন্ধকার রাত নেমে এসেছে। জানালার বাইরে টুপটাপ বৃষ্টি পড়ছে..."
+                                }
+                            )
                         },
                         minLines = 5,
-                        maxLines = 10,
+                        maxLines = 12,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("voice_script_input"),
@@ -268,7 +375,7 @@ fun VoiceStudioScreen(
                                 Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(16.dp))
                             }
                             Spacer(Modifier.width(6.dp))
-                            Text("গল্পের ছন্দ সাজান", style = MaterialTheme.typography.bodySmall)
+                            Text("আবেগ ও ছন্দ সাজান", style = MaterialTheme.typography.bodySmall)
                         }
                     }
 
@@ -282,11 +389,11 @@ fun VoiceStudioScreen(
             }
         }
 
-        // Storytelling Style Chips
+        // Storytelling Mood Chips
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "কণ্ঠের ধরন (Storytelling Mood)",
+                    text = "গল্পের আবেগ ও মেজাজ (Emotion Mood)",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
@@ -319,11 +426,110 @@ fun VoiceStudioScreen(
             }
         }
 
+        // Emotion Intensity / Pacing Selector
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "আবেগের গভীরতা ও গতি",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    EmotionIntensity.entries.forEach { intensity ->
+                        val selected = uiState.selectedIntensity == intensity
+                        Surface(
+                            onClick = { onSelectIntensity(intensity) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) WaveformTealDim else StudioSurface,
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) WaveformTeal else StudioBorder,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = intensity.labelBn,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    ),
+                                    color = if (selected) WaveformTeal else MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multi-Character Voice Assigner (shown in Audio Drama Mode)
+        if (uiState.voiceMode == VoiceMode.DRAMA && uiState.detectedSpeakers.isNotEmpty()) {
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = StudioSurface,
+                    border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.45f)),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "চরিত্র অনুযায়ী কণ্ঠ সেট করুন (${uiState.detectedSpeakers.size}টি চরিত্র)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = WaveformTeal,
+                        )
+                        uiState.detectedSpeakers.forEach { speaker ->
+                            val currentVoice = uiState.speakerVoiceMap[speaker] ?: uiState.selectedVoice
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "$speaker → ${currentVoice.nameBn}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    VoiceCatalog.personas.forEach { persona ->
+                                        val picked = persona.id == currentVoice.id
+                                        FilterChip(
+                                            selected = picked,
+                                            onClick = { onAssignSpeakerVoice(speaker, persona) },
+                                            label = { Text(persona.id, style = MaterialTheme.typography.labelSmall) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = SignalAmberDim,
+                                                selectedLabelColor = SignalAmber,
+                                            ),
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Voice Persona Horizontal Cards
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "কণ্ঠশিল্পী নির্বাচন করুন",
+                    text = if (uiState.voiceMode == VoiceMode.DRAMA) "ডিফল্ট কণ্ঠশিল্পী (বাকি লাইনের জন্য)" else "কণ্ঠশিল্পী নির্বাচন করুন",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
@@ -385,7 +591,7 @@ fun VoiceStudioScreen(
             }
         }
 
-        // Primary Generate Button
+        // Primary Generate MP3 + SRT Button
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
@@ -408,18 +614,38 @@ fun VoiceStudioScreen(
                             strokeWidth = 2.5.dp,
                         )
                         Spacer(Modifier.width(10.dp))
-                        Text("ন্যাচারাল ভয়েস তৈরি হচ্ছে...", style = MaterialTheme.typography.titleSmall)
+                        Text("MP3 ভয়েস ও SRT তৈরি হচ্ছে...", style = MaterialTheme.typography.titleSmall)
                     } else {
                         Icon(Icons.Rounded.GraphicEq, null, Modifier.size(22.dp))
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            "স্টোরিটেলিং ভয়েস তৈরি করুন",
+                            if (uiState.voiceMode == VoiceMode.DRAMA) {
+                                "অডিও ড্রামা MP3 + SRT তৈরি করুন"
+                            } else {
+                                "ইমোশনাল MP3 ভয়েস + SRT তৈরি করুন"
+                            },
                             style = MaterialTheme.typography.titleSmall.copy(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp,
                             ),
                         )
                     }
+                }
+
+                OutlinedButton(
+                    onClick = onGenerateCreatorPack,
+                    enabled = uiState.storyScript.isNotBlank() && !isGenerating,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.65f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = WaveformTeal),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("voice_creator_pack_button"),
+                ) {
+                    Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("AI কন্টেন্ট প্যাক (টাইটেল, হুক, SEO ও Chapters)")
                 }
 
                 AiStatusBanner(
@@ -429,13 +655,15 @@ fun VoiceStudioScreen(
             }
         }
 
-        // Latest Generated Clip Preview Player
+        // Latest Generated Clip Preview & MP3/SRT Download Card
         uiState.latestGeneratedClip?.let { clip ->
             item {
                 val activeHere = uiState.activeClipPlaybackPath == clip.filePath
                 val playing = activeHere && isClipPlaying
                 val safeDur = (if (activeHere && clipDurationMs > 0L) clipDurationMs else clip.durationMs).coerceAtLeast(1L)
                 val progress = if (activeHere) (clipPositionMs.toFloat() / safeDur).coerceIn(0f, 1f) else 0f
+                val isMp3 = clip.filePath.endsWith(".mp3", ignoreCase = true)
+                val cueCount = SrtEngine.fromJson(clip.srtJson).size
 
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -468,7 +696,7 @@ fun VoiceStudioScreen(
                                     )
                                 }
                             }
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = clip.title,
                                     style = MaterialTheme.typography.titleMedium,
@@ -477,16 +705,39 @@ fun VoiceStudioScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "${clip.voiceLabelBn}  •  ${clip.styleLabelBn}  •  ${SrtEngine.formatClockShort(clip.durationMs)}",
+                                    text = "${clip.voiceLabelBn} • ${clip.styleLabelBn}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = WaveformTeal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = SignalAmberDim,
+                                    ) {
+                                        Text(
+                                            text = if (isMp3) "MP3 • 128kbps" else "WAV",
+                                            style = TimecodeTextStyle.copy(fontSize = 10.sp),
+                                            color = SignalAmber,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = WaveformTealDim,
+                                    ) {
+                                        Text(
+                                            text = "${SrtEngine.formatClockShort(clip.durationMs)} • ${if (cueCount > 0) "${cueCount} লাইন SRT" else "SRT প্রস্তুত"}",
+                                            style = TimecodeTextStyle.copy(fontSize = 10.sp),
+                                            color = WaveformTeal,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
                             }
                             IconButton(onClick = { onShareClip(clip) }) {
                                 Icon(Icons.Rounded.Share, contentDescription = "শেয়ার", tint = SignalAmber)
-                            }
-                            IconButton(onClick = { onExportClip(clip) }) {
-                                Icon(Icons.Rounded.FileDownload, contentDescription = "সেভ WAV", tint = WaveformTeal)
                             }
                         }
 
@@ -495,21 +746,55 @@ fun VoiceStudioScreen(
                             progress = progress,
                         )
 
-                        Button(
+                        // Direct MP3 + SRT Download Buttons
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = { onExportClipMp3(clip) },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SignalAmber,
+                                    contentColor = OnAmber,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("download_mp3_button"),
+                            ) {
+                                Icon(Icons.Rounded.FileDownload, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isMp3) "MP3 ডাউনলোড" else "WAV ডাউনলোড")
+                            }
+                            OutlinedButton(
+                                onClick = { onExportClipSrt(clip) },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.7f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = WaveformTeal),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("download_clip_srt_button"),
+                            ) {
+                                Icon(Icons.Rounded.Subtitles, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("SRT ডাউনলোড")
+                            }
+                        }
+
+                        OutlinedButton(
                             onClick = { onOpenClipInEditor(clip) },
                             shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = WaveformTeal,
-                                contentColor = OnTeal,
-                            ),
+                            border = BorderStroke(1.dp, StudioBorder),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .testTag("open_voice_in_editor_button"),
                         ) {
-                            Icon(Icons.Rounded.OpenInNew, null, Modifier.size(18.dp))
+                            Icon(Icons.Rounded.OpenInNew, null, Modifier.size(18.dp), tint = WaveformTeal)
                             Spacer(Modifier.width(8.dp))
-                            Text("খসড়া SRT সহ সিঙ্ক এডিটরে খুলুন")
+                            Text("সিঙ্ক করা SRT সহ এডিটরে খুলুন", color = MaterialTheme.colorScheme.onBackground)
                         }
                     }
                 }

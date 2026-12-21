@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,6 +75,7 @@ import com.example.R
 import com.example.domain.model.AiTranscribeMode
 import com.example.domain.model.IssueSeverity
 import com.example.domain.model.SrtCue
+import com.example.domain.model.SubtitleExportFormat
 import com.example.domain.model.SyncReport
 import com.example.domain.srt.SrtEngine
 import com.example.ui.StudioUiState
@@ -101,6 +103,7 @@ import com.example.ui.theme.WaveformTealDim
 @Composable
 fun SyncEditorScreen(
     uiState: StudioUiState,
+    activeTextModelLabel: String,
     isPlaying: Boolean,
     positionMs: Long,
     durationMs: Long,
@@ -108,9 +111,17 @@ fun SyncEditorScreen(
     activeCueIndex: Int,
     syncReport: SyncReport,
     onImportAudio: () -> Unit,
+    onImportVideo: () -> Unit,
     onImportSrt: () -> Unit,
     onExportSrt: () -> Unit,
     onShareSrt: () -> Unit,
+    onOpenExportFormatSheet: () -> Unit,
+    onDismissExportFormatSheet: () -> Unit,
+    onExportFormat: (SubtitleExportFormat) -> Unit,
+    onShareFormat: (SubtitleExportFormat) -> Unit,
+    onApplyReelsFormat: () -> Unit,
+    onApplyYouTubeFormat: () -> Unit,
+    onGenerateCreatorPack: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
@@ -156,16 +167,16 @@ fun SyncEditorScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "Shruti Studio",
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
-                    text = uiState.audioTrack?.displayName ?: "অডিও ও বাংলা SRT সিঙ্ক স্টুডিও",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (uiState.audioTrack != null) WaveformTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = uiState.audioTrack?.displayName ?: "মডেল: $activeTextModelLabel",
+                    style = if (uiState.audioTrack != null) MaterialTheme.typography.bodySmall else TimecodeTextStyle.copy(fontSize = 10.sp),
+                    color = WaveformTeal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -247,6 +258,14 @@ fun SyncEditorScreen(
                     tag = "import_audio_button",
                 )
                 StudioPillAction(
+                    label = "ভিডিও → SRT",
+                    icon = Icons.Rounded.VideoFile,
+                    containerColor = StudioSurfaceElevated,
+                    contentColor = SignalAmber,
+                    onClick = onImportVideo,
+                    tag = "import_video_button",
+                )
+                StudioPillAction(
                     label = "SRT আনুন",
                     icon = Icons.Rounded.UploadFile,
                     containerColor = StudioSurfaceElevated,
@@ -270,6 +289,22 @@ fun SyncEditorScreen(
                         contentColor = SignalAmber,
                         onClick = onPolishSrt,
                         tag = "polish_srt_button",
+                    )
+                    StudioPillAction(
+                        label = "Reels / এক্সপোর্ট",
+                        icon = Icons.Rounded.Subtitles,
+                        containerColor = StudioSurfaceElevated,
+                        contentColor = WaveformTeal,
+                        onClick = onOpenExportFormatSheet,
+                        tag = "open_export_format_button",
+                    )
+                    StudioPillAction(
+                        label = "AI কন্টেন্ট প্যাক",
+                        icon = Icons.Rounded.AutoAwesome,
+                        containerColor = SignalAmberDim,
+                        contentColor = SignalAmber,
+                        onClick = onGenerateCreatorPack,
+                        tag = "creator_pack_button",
                     )
                 }
             }
@@ -510,7 +545,7 @@ fun SyncEditorScreen(
                     )
                 }
                 Text(
-                    text = "২ মিনিট হোক বা ১৫ মিনিট—বড় অডিও স্বয়ংক্রিয়ভাবে ৪০ সেকেন্ডের ছোট খণ্ডে ভাগ করে নিখুঁত বাংলা SRT তৈরি হবে।",
+                    text = "সক্রিয় মডেল: $activeTextModelLabel • বড় অডিও স্বয়ংক্রিয়ভাবে ৪০ সেকেন্ডের ছোট খণ্ডে ভাগ করে নিখুঁত বাংলা SRT তৈরি হবে।",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -622,6 +657,89 @@ fun SyncEditorScreen(
                 }
             },
         )
+    }
+
+    // Reels/Shorts, YouTube & Multi-Format Export Sheet
+    if (uiState.showExportFormatSheet) {
+        ModalBottomSheet(
+            onDismissRequest = onDismissExportFormatSheet,
+            containerColor = StudioSurfaceElevated,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "ফরম্যাট ও মাল্টি-এক্সপোর্ট",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "ভিডিও প্ল্যাটফর্ম অনুযায়ী সাবটাইটেল লাইন সাজান:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onApplyReelsFormat,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = SignalAmber, contentColor = OnAmber),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("apply_reels_format_button"),
+                    ) {
+                        Text("Reels / Shorts (২–৩ শব্দ)", style = MaterialTheme.typography.labelLarge)
+                    }
+                    OutlinedButton(
+                        onClick = onApplyYouTubeFormat,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.7f)),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("apply_youtube_format_button"),
+                    ) {
+                        Text("YouTube (২ লাইন)", color = WaveformTeal, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
+                Text(
+                    text = "ফাইল হিসেবে ডাউনলোড বা শেয়ার করুন:",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                SubtitleExportFormat.entries.forEach { format ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = StudioSurface,
+                        border = BorderStroke(1.dp, StudioBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = format.labelBn,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = { onShareFormat(format) }) {
+                                Icon(Icons.Rounded.Share, contentDescription = "${format.labelBn} শেয়ার", tint = SignalAmber)
+                            }
+                            IconButton(onClick = {
+                                onDismissExportFormatSheet()
+                                onExportFormat(format)
+                            }) {
+                                Icon(Icons.Rounded.FileDownload, contentDescription = "${format.labelBn} ডাউনলোড", tint = WaveformTeal)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

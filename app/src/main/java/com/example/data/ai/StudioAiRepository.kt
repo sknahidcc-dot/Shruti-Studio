@@ -5,13 +5,26 @@ import android.util.Log
 import com.example.appcheck.isFirebaseReady
 import com.example.data.audio.AudioChunk
 import com.example.data.audio.AudioChunker
-import com.example.data.audio.WavEncoder
+import com.example.data.audio.MergedVoiceResult
+import com.example.data.audio.Mp3Converter
+import com.example.data.audio.PcmVoiceSegment
+import com.example.data.audio.StoryScriptSegmenter
+import com.example.data.local.CharacterProfile
+import com.example.data.local.StudioPreferences
+import com.example.data.local.VideoSkillPreset
+import com.example.domain.audio.AudioDramaParser
 import com.example.domain.model.AiTranscribeMode
 import com.example.domain.model.AudioTrackInfo
+import com.example.domain.model.ChatAttachment
+import com.example.domain.model.CreatorContentPack
+import com.example.domain.model.EmotionIntensity
 import com.example.domain.model.SrtCue
 import com.example.domain.model.StoryStyle
+import com.example.domain.model.StudioChatMessage
+import com.example.domain.model.VoiceCatalog
 import com.example.domain.model.VoicePersona
 import com.example.domain.srt.SrtEngine
+import com.example.data.video.VideoAspect
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -35,6 +48,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
 
 private const val TAG = "StudioAiRepository"
@@ -42,6 +56,10 @@ private const val PRIMARY_CHUNK_TIMEOUT_MS = 55_000L
 private const val FALLBACK_CHUNK_TIMEOUT_MS = 65_000L
 private const val TTS_TIMEOUT_MS = 90_000L
 private const val POLISH_BATCH_SIZE = 25
+
+// Default Direct REST models (configurable in Settings -> Defaults)
+private const val DEFAULT_REST_TEXT_MODEL = "gemini-2.5-flash"
+private const val DEFAULT_REST_TTS_MODEL = "gemini-3.8-flash-tts"
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -57,8 +75,185 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "deadline exceeded",
 )
 
-class StudioAiRepository {
+class StudioAiRepository(
+    private val apiKeyManager: ApiKeyManager,
+    private val studioPreferences: StudioPreferences,
+) {
+    fun currentTextProvider(): AiProvider =
+        AiProvider.fromId(studioPreferences.defaults.value.defaultTextProvider)
 
+    fun currentTextModelId(): String =
+        studioPreferences.defaults.value.defaultTextModel.ifBlank { currentTextProvider().defaultModelId }
+
+    fun currentTtsModelId(): String =
+        studioPreferences.defaults.value.defaultTtsModel.ifBlank { DEFAULT_REST_TTS_MODEL }
+
+    fun currentAnimationProvider(): AiProvider =
+        AiProvider.fromId(studioPreferences.defaults.value.defaultAnimationProvider)
+
+    fun currentAnimationModelId(): String =
+        studioPreferences.defaults.value.defaultAnimationModel.ifBlank { currentAnimationProvider().defaultModelId }
+
+    fun currentLanguage(): String =
+        studioPreferences.defaults.value.defaultLanguage.ifBlank { "বাংলা (Bengali)" }
+
+    /**
+     * Runs a text/code prompt on the chosen provider across all its enabled API keys.
+     * If auto-failover is enabled and that provider runs out of quota or has no key,
+     * automatically switches to the next configured provider (preferring free tiers: Gemini -> Groq -> OpenRouter).
+     * Returns Pair(responseText, effectiveProviderAndModelLabel).
+     */
+    private suspend fun runTextAcrossProviders(
+        preferredProvider: AiProvider,
+        preferredModel: String,
+        promptText: String,
+        systemPrompt: String = "",
+        maxTokens: Int = 8192,
+        onStatus: (String) -> Unit,
+    ): Pair<String, String> {
+        val candidateProviders = if (apiKeyManager.autoFailover.value) {
+            AiProvider.defaultFailoverOrder(preferredProvider)
+        } else {
+            listOf(preferredProvider)
+        }
+
+        var lastError: Exception? = null
+        var attemptedAnyKey = false
+
+        for (provider in candidateProviders) {
+            val keys = apiKeyManager.getOrderedFailoverKeys(provider)
+            if (keys.isEmpty()) continue
+            attemptedAnyKey = true
+            val modelId = if (provider == preferredProvider && preferredModel.isNotBlank()) {
+                preferredModel
+            } else {
+                provider.defaultModelId
+            }
+
+            for ((idx, entry) in keys.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    onStatus("${provider.shortLabel} ($modelId) চলছে — ${entry.label}...")
+                    val result = MultiProviderAiClient.generateText(
+                        provider = provider,
+                        apiKey = entry.apiKey,
+                        modelName = modelId,
+                        promptText = promptText,
+                        systemPrompt = systemPrompt,
+                        maxTokens = maxTokens,
+                    )
+                    apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.VERIFIED, promoteToActive = (provider == AiProvider.GEMINI))
+                    return result to "${provider.shortLabel} • $modelId"
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: GeminiHttpException) {
+                    lastError = e
+                    when {
+                        e.isQuotaOrRateLimit -> {
+                            apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.QUOTA_EXCEEDED)
+                            onStatus("${entry.label} (${provider.shortLabel}) কোটা শেষ—অন্য Key/মডেলে সুইচ হচ্ছে...")
+                        }
+                        e.isInvalidKey -> {
+                            apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.INVALID)
+                            onStatus("${entry.label} (${provider.shortLabel}) Key কাজ করছে না—অন্যটিতে চেষ্টা হচ্ছে...")
+                        }
+                        e.isRetryableOnNextKey -> {
+                            onStatus("${provider.shortLabel} ব্যস্ত—পরেরটিতে চেষ্টা হচ্ছে...")
+                        }
+                        else -> if (idx == keys.lastIndex) break
+                    }
+                } catch (e: Exception) {
+                    lastError = e
+                    onStatus("${provider.shortLabel}-এ ত্রুটি—অন্য প্রোভাইডারে চেষ্টা হচ্ছে...")
+                }
+            }
+        }
+
+        if (!attemptedAnyKey && isFirebaseReady()) {
+            val firebaseReply = runWithFallback(primaryTextModel, fallbackTextModel) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(
+                    if (systemPrompt.isNotBlank()) "$systemPrompt\n\n$promptText" else promptText
+                ).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString().trim()
+            }
+            return firebaseReply to "gemini-4-hydrogen (Firebase)"
+        }
+
+        throw lastError ?: IllegalStateException(
+            "কোনো API Key যোগ করা নেই। সেটিংস থেকে আপনার ফ্রি Gemini / Groq / OpenRouter (অথবা Claude) API Key যোগ করুন।"
+        )
+    }
+
+    /**
+     * Generates a self-contained, smooth HTML/CSS/SVG 2D vector animation synced with audio duration
+     * and optional Bengali SRT subtitle timeline. Returns Pair(cleanHtml, effectiveModelLabel).
+     */
+    suspend fun generate2dAnimationHtml(
+        scenePrompt: String,
+        aspect: VideoAspect,
+        durationMs: Long,
+        cues: List<SrtCue>,
+        activeSkill: VideoSkillPreset? = null,
+        providerOverride: AiProvider? = null,
+        modelOverride: String? = null,
+        onStatus: (String) -> Unit,
+    ): Pair<String, String> {
+        val provider = providerOverride ?: currentAnimationProvider()
+        val model = modelOverride?.takeIf { it.isNotBlank() } ?: currentAnimationModelId()
+        val durationSec = (durationMs.coerceAtLeast(3000L) / 1000.0)
+        val srtTimeline = if (cues.isNotEmpty()) {
+            cues.take(40).joinToString("\n") {
+                "${it.startMs}ms–${it.endMs}ms: ${it.text.replace('\n', ' ')}"
+            }
+        } else "No SRT cues provided; animate continuously based on scene mood."
+
+        val systemPrompt = """
+            You are an elite 2D vector motion graphics designer and SVG/CSS/JS animator.
+            Output ONLY ONE complete, self-contained HTML5 document (no explanation before or after).
+            Strict technical requirements:
+            1. Canvas aspect ratio: ${aspect.width}x${aspect.height} (${aspect.labelBn}).
+            2. html, body must have margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#0E1116.
+            3. Use rich, cinematic 2D vector artwork with inline <svg viewBox="0 0 ${aspect.width} ${aspect.height}" width="100%" height="100%"> (gradients, layered scenery, atmospheric lighting, silhouettes/characters, particles, sky, clouds, rain/stars, camera parallax, etc.).
+            4. Do NOT load any external URLs, images, CDNs, or fonts. Everything must be inline SVG + CSS + vanilla JS.
+            5. IMPORTANT: Do NOT render subtitle text inside the SVG—the app burns crisp Bengali subtitles automatically at the bottom 16% of the frame. Keep the lower 16% visually calm/uncluttered.
+            6. CRITICAL: Define a global deterministic JavaScript function:
+               window.seekToTime = function(timeMs, totalMs) { ... }
+               that updates ALL animated SVG element transforms, opacities, colors, scene transitions, particle positions, and camera motion strictly as a function of timeMs (0 to ${durationMs}ms). Also run a lightweight requestAnimationFrame loop so live preview animates smoothly right away.
+            7. Aim for gorgeous, expressive Kurzgesagt / Lottie / flat-editorial vector animation quality with distinct visual scenes timed to the story timeline.
+        """.trimIndent()
+
+        val userPrompt = buildString {
+            appendLine("Create a stunning ${String.format("%.1f", durationSec)}-second (${durationMs} ms) 2D HTML/CSS/SVG animation.")
+            appendLine("User scene direction / story prompt:")
+            appendLine(scenePrompt.ifBlank { "একটি আবেগপূর্ণ ও সিনেমেটিক বাংলা গল্পের ২ডি ভেক্টর অ্যানিমেশন দৃশ্য তৈরি করো।" })
+            if (activeSkill != null) {
+                appendLine("\nActive creator skill style (${activeSkill.name}):")
+                appendLine(activeSkill.instructions)
+            }
+            appendLine("\nAudio/SRT timeline for scene changes:")
+            appendLine(srtTimeline)
+            appendLine("\nReturn ONLY the complete <!DOCTYPE html>...</html> code.")
+        }
+
+        val (raw, label) = runTextAcrossProviders(
+            preferredProvider = provider,
+            preferredModel = model,
+            promptText = userPrompt,
+            systemPrompt = systemPrompt,
+            maxTokens = 8192,
+            onStatus = onStatus,
+        )
+        val html = MultiProviderAiClient.extractHtmlDocument(raw)
+        if (!html.contains("<svg", ignoreCase = true) && !html.contains("<canvas", ignoreCase = true) && !html.contains("<html", ignoreCase = true)) {
+            throw IllegalStateException("AI সঠিক HTML/CSS/SVG কোড তৈরি করতে পারেনি। আবার চেষ্টা করুন বা অন্য মডেল বেছে নিন।")
+        }
+        return html to label
+    }
+
+    // --- Firebase AI Logic schemas (fallback gateway when no user API key is configured) ---
     private val srtResponseSchema = Schema.obj(
         properties = mapOf(
             "cues" to Schema.array(
@@ -80,13 +275,71 @@ class StudioAiRepository {
         )
     )
 
+    private val contentPackSchema = Schema.obj(
+        properties = mapOf(
+            "hooks" to Schema.array(items = Schema.string(description = "Opening 3-second Bengali hook")),
+            "titles" to Schema.array(items = Schema.string(description = "High-CTR YouTube/Reels Bengali title")),
+            "description" to Schema.string(description = "SEO-friendly Bengali description"),
+            "hashtags" to Schema.array(items = Schema.string(description = "Hashtag without spaces")),
+            "chapters" to Schema.array(items = Schema.string(description = "Timestamped YouTube chapter e.g. 00:00 ভূমিকা")),
+            "thumbnailIdeas" to Schema.array(items = Schema.string(description = "Visual thumbnail concept in Bengali")),
+        )
+    )
+
+    // --- REST JSON schemas ---
+    private val restSrtSchema: JSONObject by lazy {
+        JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject().put(
+                    "cues",
+                    JSONObject()
+                        .put("type", "ARRAY")
+                        .put(
+                            "items",
+                            JSONObject()
+                                .put("type", "OBJECT")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("startMs", JSONObject().put("type", "INTEGER"))
+                                        .put("endMs", JSONObject().put("type", "INTEGER"))
+                                        .put("text", JSONObject().put("type", "STRING"))
+                                )
+                                .put("required", JSONArray().put("startMs").put("endMs").put("text"))
+                        )
+                )
+            )
+            .put("required", JSONArray().put("cues"))
+    }
+
+    private val restContentPackSchema: JSONObject by lazy {
+        JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("hooks", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("titles", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("description", JSONObject().put("type", "STRING"))
+                    .put("hashtags", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("chapters", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("thumbnailIdeas", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+            )
+            .put("required", JSONArray().put("hooks").put("titles").put("description").put("hashtags").put("chapters").put("thumbnailIdeas"))
+    }
+
     private fun srtGenerationConfig(level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = srtResponseSchema
         maxOutputTokens = 8192
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
+        thinkingConfig = thinkingConfig { thinkingLevel = level }
+    }
+
+    private fun textGenerationConfig(level: ThinkingLevel, maxTokens: Int = 4096) = generationConfig {
+        maxOutputTokens = maxTokens
+        thinkingConfig = thinkingConfig { thinkingLevel = level }
     }
 
     private val primarySrtModel: GenerativeModel by lazy {
@@ -103,13 +356,6 @@ class StudioAiRepository {
         )
     }
 
-    private fun textGenerationConfig(level: ThinkingLevel, maxTokens: Int = 4096) = generationConfig {
-        maxOutputTokens = maxTokens
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
-    }
-
     private val primaryTextModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
             modelName = "gemini-4-hydrogen",
@@ -124,10 +370,92 @@ class StudioAiRepository {
         )
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
+    private val contentPackModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = contentPackSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+            },
+        )
+    }
+
+    private val fallbackContentPackModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = contentPackSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.MINIMAL }
+            },
+        )
+    }
+
+    /**
+     * Executes an AI operation across ALL enabled user Gemini API keys with automatic quota failover.
+     * Falls back to built-in Firebase AI Logic if no user API keys are configured.
+     */
+    private suspend fun <T> runWithKeyPoolOrFirebase(
+        onStatus: (String) -> Unit,
+        restCall: suspend (apiKey: String) -> T,
+        firebaseCall: suspend () -> T,
+    ): T {
+        val keys = apiKeyManager.getOrderedFailoverKeys()
+        if (keys.isEmpty()) {
+            ensureFirebaseReady()
+            return firebaseCall()
         }
+
+        var lastError: Exception? = null
+        for ((idx, entry) in keys.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val result = restCall(entry.apiKey)
+                apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.VERIFIED, promoteToActive = true)
+                return result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiHttpException) {
+                lastError = e
+                when {
+                    e.isQuotaOrRateLimit -> {
+                        apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.QUOTA_EXCEEDED)
+                        if (idx < keys.lastIndex) {
+                            onStatus("${entry.label}-এর কোটা শেষ—স্বয়ংক্রিয়ভাবে ${keys[idx + 1].label}-এ সুইচ হচ্ছে...")
+                            continue
+                        }
+                    }
+                    e.isInvalidKey -> {
+                        apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.INVALID)
+                        if (idx < keys.lastIndex) {
+                            onStatus("${entry.label}-এর key কাজ করছে না—${keys[idx + 1].label}-এ চেষ্টা হচ্ছে...")
+                            continue
+                        }
+                    }
+                    e.isRetryableOnNextKey && idx < keys.lastIndex -> {
+                        onStatus("${entry.label} ব্যস্ত—${keys[idx + 1].label}-এ সুইচ হচ্ছে...")
+                        continue
+                    }
+                }
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (idx < keys.lastIndex) {
+                    onStatus("${entry.label}-এ সমস্যা হয়েছে—${keys[idx + 1].label}-এ চেষ্টা হচ্ছে...")
+                    continue
+                }
+                throw e
+            }
+        }
+
+        throw lastError ?: IllegalStateException("সবগুলো API Key-এর কোটা শেষ হয়ে গেছে। সেটিংস থেকে নতুন Key যোগ করুন।")
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
             val message = e.message.orEmpty().lowercase()
             if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
@@ -154,18 +482,12 @@ class StudioAiRepository {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
+            if (!isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
         return withTimeout(fallbackTimeoutMs) { block(fallback) }
     }
 
-    /**
-     * Transcribes audio of ANY length (2m, 10m, 15m+) into synchronized Bengali SRT cues
-     * by automatically slicing into compact 40s 16kHz mono WAV chunks and emitting live partial cues.
-     */
     suspend fun generateBengaliSrtFromAudio(
         context: Context,
         track: AudioTrackInfo,
@@ -173,7 +495,9 @@ class StudioAiRepository {
         onProgress: (String) -> Unit,
         onPartialCues: (List<SrtCue>) -> Unit,
     ): List<SrtCue> = withContext(Dispatchers.IO) {
-        ensureFirebaseReady()
+        if (!apiKeyManager.hasEnabledUserKeys()) {
+            ensureFirebaseReady()
+        }
 
         onProgress("অডিওটি ছোট খণ্ডে প্রস্তুত করা হচ্ছে...")
         val chunks = AudioChunker.sliceIntoChunks(
@@ -184,25 +508,17 @@ class StudioAiRepository {
         )
 
         val accumulatedCues = mutableListOf<SrtCue>()
-
         for (chunk in chunks) {
             currentCoroutineContext().ensureActive()
-            val label = if (chunks.size > 1) {
-                "খণ্ড ${chunk.index + 1}/${chunks.size}"
-            } else {
-                "অডিও"
-            }
+            val label = if (chunks.size > 1) "খণ্ড ${chunk.index + 1}/${chunks.size}" else "অডিও"
             onProgress("$label বিশ্লেষণ করে বাংলা SRT তৈরি হচ্ছে...")
 
             val chunkCues = transcribeChunkWithAutoSplit(
                 chunk = chunk,
                 mode = mode,
                 allowSplit = true,
-                onProgress = { detail ->
-                    onProgress("$label: $detail")
-                },
+                onProgress = { detail -> onProgress("$label: $detail") },
             )
-
             accumulatedCues.addAll(chunkCues)
             val ordered = normalizeMergedCues(accumulatedCues, track.durationMs)
             accumulatedCues.clear()
@@ -213,7 +529,6 @@ class StudioAiRepository {
         if (accumulatedCues.isEmpty()) {
             throw IllegalStateException("অডিওতে কোনো স্পষ্ট কথা শনাক্ত করা যায়নি।")
         }
-
         accumulatedCues.toList()
     }
 
@@ -230,7 +545,6 @@ class StudioAiRepository {
             if (allowSplit) {
                 val halves = AudioChunker.splitChunkInHalf(chunk)
                 if (halves != null) {
-                    Log.w(TAG, "Chunk ${chunk.index + 1} timed out; auto-splitting in half and retrying")
                     onProgress("বড় অংশটি দুই ভাগে ভাগ করে দ্রুত তৈরি করা হচ্ছে...")
                     val first = transcribeChunkWithAutoSplit(halves.first, mode, allowSplit = false, onProgress)
                     val second = transcribeChunkWithAutoSplit(halves.second, mode, allowSplit = false, onProgress)
@@ -258,74 +572,74 @@ class StudioAiRepository {
                 "Transcribe or translate the audio into expressive, poetic Bengali storytelling subtitles (বাংলা). Keep each line short (max 1-2 natural reading lines, roughly 5-12 words) with dramatic pause-aligned timestamps."
         }
 
-        val prompt = content {
-            inlineData(chunk.bytes, chunk.mimeType)
-            text(
-                buildString {
-                    appendLine("You are an expert Bengali subtitle synchronization engineer.")
-                    appendLine(modeInstruction)
-                    appendLine("This audio clip is ${String.format("%.1f", durationSec)} seconds (${chunk.durationMs} ms) long.")
-                    appendLine("Rules:")
-                    appendLine("1. Output strictly valid JSON matching the schema.")
-                    appendLine("2. Timestamps MUST start from 0 ms relative to THIS clip beginning and never exceed ${chunk.durationMs} ms.")
-                    appendLine("3. Every cue must have non-overlapping, strictly increasing integer startMs and endMs (endMs > startMs + 300).")
-                    appendLine("4. Write all subtitle text strictly in Bengali Unicode script (বাংলা).")
-                    appendLine("5. Keep each subtitle cue readable (roughly 2 to 6 seconds each).")
-                    appendLine("6. If the clip contains only silence or music with no speech, return an empty cues array [].")
-                }
-            )
+        val promptText = buildString {
+            appendLine("You are an expert Bengali subtitle synchronization engineer.")
+            appendLine(modeInstruction)
+            appendLine("This audio clip is ${String.format("%.1f", durationSec)} seconds (${chunk.durationMs} ms) long.")
+            appendLine("Rules:")
+            appendLine("1. Output strictly valid JSON matching the schema.")
+            appendLine("2. Timestamps MUST start from 0 ms relative to THIS clip beginning and never exceed ${chunk.durationMs} ms.")
+            appendLine("3. Every cue must have non-overlapping, strictly increasing integer startMs and endMs (endMs > startMs + 300).")
+            appendLine("4. Write all subtitle text strictly in Bengali Unicode script (বাংলা).")
+            appendLine("5. Keep each subtitle cue readable (roughly 2 to 6 seconds each).")
+            appendLine("6. If the clip contains only silence or music with no speech, return an empty cues array [].")
         }
 
-        val jsonText = runWithFallback(
-            primary = primarySrtModel,
-            fallback = fallbackSrtModel,
-        ) { model ->
-            val buffer = StringBuilder()
-            var chunkCount = 0
-            model.generateContentStream(prompt).collect { responseChunk ->
-                val delta = responseChunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
-                    chunkCount++
-                    if (chunkCount % 3 == 0) {
-                        onProgress("লাইন সাজানো হচ্ছে... (${buffer.length} অক্ষর)")
+        val activeTextModel = currentTextModelId()
+        val jsonText = runWithKeyPoolOrFirebase(
+            onStatus = onProgress,
+            restCall = { apiKey ->
+                DirectGeminiRestClient.generateJsonWithAudio(
+                    apiKey = apiKey,
+                    modelName = activeTextModel,
+                    audioBytes = chunk.bytes,
+                    audioMimeType = chunk.mimeType,
+                    promptText = promptText,
+                    responseSchema = restSrtSchema,
+                )
+            },
+            firebaseCall = {
+                val prompt = content {
+                    inlineData(chunk.bytes, chunk.mimeType)
+                    text(promptText)
+                }
+                runWithFallback(primarySrtModel, fallbackSrtModel) { model ->
+                    val buffer = StringBuilder()
+                    var chunkCount = 0
+                    model.generateContentStream(prompt).collect { responseChunk ->
+                        val delta = responseChunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            buffer.append(delta)
+                            chunkCount++
+                            if (chunkCount % 3 == 0) {
+                                onProgress("লাইন সাজানো হচ্ছে... (${buffer.length} অক্ষর)")
+                            }
+                        }
                     }
+                    buffer.toString()
                 }
-            }
-            buffer.toString()
-        }
+            },
+        )
 
-        if (jsonText.isBlank()) {
-            return emptyList()
-        }
-
+        if (jsonText.isBlank()) return emptyList()
         return parseChunkCues(jsonText, chunk.startOffsetMs, chunk.durationMs)
     }
 
-    /**
-     * Polishes Bengali spelling, punctuation, and readability in batches so long SRTs never time out.
-     */
     suspend fun polishBengaliSrt(
         cues: List<SrtCue>,
         audioDurationMs: Long,
         onProgress: (String) -> Unit,
     ): List<SrtCue> {
-        ensureFirebaseReady()
         if (cues.isEmpty()) return emptyList()
-
         val batches = cues.chunked(POLISH_BATCH_SIZE)
         val merged = mutableListOf<SrtCue>()
 
         batches.forEachIndexed { idx, batch ->
             currentCoroutineContext().ensureActive()
             onProgress(
-                if (batches.size > 1) {
-                    "বানান ও সিঙ্ক পরিমার্জন (${idx + 1}/${batches.size})..."
-                } else {
-                    "বাংলা বানান ও টাইমিং পরিমার্জন করা হচ্ছে..."
-                }
+                if (batches.size > 1) "বানান ও সিঙ্ক পরিমার্জন (${idx + 1}/${batches.size})..."
+                else "বাংলা বানান ও টাইমিং পরিমার্জন করা হচ্ছে..."
             )
-
             val inputJson = SrtEngine.toJson(batch)
             val prompt = """
                 You are a Bengali subtitle proofreader and timing specialist.
@@ -336,16 +650,24 @@ class StudioAiRepository {
                 $inputJson
             """.trimIndent()
 
-            val jsonText = runWithFallback(
-                primary = primarySrtModel,
-                fallback = fallbackSrtModel,
-            ) { model ->
-                val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
-                }
-                buffer.toString()
-            }
+            val jsonText = runWithKeyPoolOrFirebase(
+                onStatus = onProgress,
+                restCall = { apiKey ->
+                    DirectGeminiRestClient.generateJsonText(
+                        apiKey = apiKey,
+                        modelName = currentTextModelId(),
+                        promptText = prompt,
+                        responseSchema = restSrtSchema,
+                    )
+                },
+                firebaseCall = {
+                    runWithFallback(primarySrtModel, fallbackSrtModel) { model ->
+                        val buffer = StringBuilder()
+                        model.generateContentStream(prompt).collect { buffer.append(it.text.orEmpty()) }
+                        buffer.toString()
+                    }
+                },
+            )
 
             if (jsonText.isNotBlank()) {
                 merged.addAll(parseChunkCues(jsonText, offsetMs = 0L, chunkDurationMs = audioDurationMs))
@@ -353,19 +675,14 @@ class StudioAiRepository {
                 merged.addAll(batch)
             }
         }
-
         return normalizeMergedCues(merged, audioDurationMs)
     }
 
-    /**
-     * Enhances plain Bengali/English text into a warm, expressive storytelling narration script.
-     */
     suspend fun enhanceStoryScript(
         rawScript: String,
         style: StoryStyle,
         onChunk: (String) -> Unit,
     ): String {
-        ensureFirebaseReady()
         val prompt = """
             Rewrite the following text into a natural, captivating Bengali storytelling narration script (শুধু বাংলায় বর্ণনা).
             Target mood: ${style.labelBn} — ${style.directorNote}
@@ -378,20 +695,29 @@ class StudioAiRepository {
             $rawScript
         """.trimIndent()
 
-        val result = runWithFallback(
-            primary = primaryTextModel,
-            fallback = fallbackTextModel,
-        ) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
-                    onChunk(buffer.toString())
+        val result = runWithKeyPoolOrFirebase(
+            onStatus = { onChunk(it) },
+            restCall = { apiKey ->
+                DirectGeminiRestClient.generatePlainText(
+                    apiKey = apiKey,
+                    modelName = currentTextModelId(),
+                    promptText = prompt,
+                ).trim()
+            },
+            firebaseCall = {
+                runWithFallback(primaryTextModel, fallbackTextModel) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            buffer.append(delta)
+                            onChunk(buffer.toString())
+                        }
+                    }
+                    buffer.toString().trim()
                 }
-            }
-            buffer.toString().trim()
-        }
+            },
+        )
 
         if (result.isBlank()) {
             throw IllegalStateException("গল্পের স্ক্রিপ্ট তৈরি করা যায়নি।")
@@ -400,46 +726,218 @@ class StudioAiRepository {
     }
 
     /**
-     * Synthesizes natural storytelling voice audio bytes (WAV) using Gemini TTS via Firebase AI Logic.
+     * Synthesizes a single-voice emotional storytelling MP3 + exact synced SRT.
      */
-    @OptIn(PublicPreviewAPI::class)
-    suspend fun generateStoryVoiceWav(
+    suspend fun generateEmotionalStoryWithSyncSrt(
         scriptText: String,
         voice: VoicePersona,
         style: StoryStyle,
-    ): ByteArray {
-        ensureFirebaseReady()
-        val ttsConfig = generationConfig {
-            responseModalities = listOf(ResponseModality.AUDIO)
-            speechConfig = SpeechConfig(voice = Voice(voice.id))
+        intensity: EmotionIntensity,
+        onProgress: (String) -> Unit,
+    ): MergedVoiceResult {
+        val chunks = StoryScriptSegmenter.splitIntoChunks(scriptText, maxCharsPerChunk = 340)
+        if (chunks.isEmpty()) {
+            throw IllegalStateException("ভয়েস তৈরির জন্য আগে গল্প বা টেক্সট লিখুন।")
+        }
+        val pcmSegments = mutableListOf<PcmVoiceSegment>()
+
+        chunks.forEachIndexed { idx, chunkText ->
+            currentCoroutineContext().ensureActive()
+            val label = if (chunks.size > 1) {
+                "অংশ ${idx + 1}/${chunks.size}: ${voice.nameBn} কণ্ঠে ভয়েস তৈরি হচ্ছে..."
+            } else {
+                "${voice.nameBn} কণ্ঠে ইমোশনাল ভয়েস তৈরি হচ্ছে..."
+            }
+            onProgress(label)
+
+            val directedPrompt = """
+                ${style.directorNote}
+                ${intensity.pacingNote}
+                Deliver this as a deeply authentic human storyteller—conveying mood, natural breaths, subtle emotional pauses at punctuation (। , … ? !), and crystal-clear Bengali pronunciation.
+                Honor any inline vocal expression tags like <laugh>, <sigh>, or <short pause> naturally if present in the script.
+                Read ONLY the script text below aloud without reading these instructions:
+
+                $chunkText
+            """.trimIndent()
+
+            val (pcmBytes, sampleRate) = synthesizeChunkAudio(
+                voiceId = voice.id,
+                promptText = directedPrompt,
+                onStatus = onProgress,
+            )
+            pcmSegments.add(PcmVoiceSegment(text = chunkText, pcmBytes = pcmBytes, sampleRate = sampleRate))
         }
 
-        val ttsModel = Firebase.ai.generativeModel(
-            modelName = "gemini-3.1-flash-tts-preview",
-            generationConfig = ttsConfig,
+        onProgress("MP3 অডিও এবং সিঙ্ক করা SRT তৈরি হচ্ছে...")
+        return Mp3Converter.mergeSegmentsWithExactSrt(pcmSegments, pauseBetweenMs = 300L)
+    }
+
+    /**
+     * Multi-character Audio Drama mode: synthesizes each character's dialogue line in their assigned
+     * voice persona and stitches everything into ONE MP3 + exact speaker-tagged synced SRT!
+     */
+    suspend fun generateAudioDramaWithSyncSrt(
+        scriptText: String,
+        speakerVoices: Map<String, VoicePersona>,
+        fallbackVoice: VoicePersona,
+        style: StoryStyle,
+        intensity: EmotionIntensity,
+        onProgress: (String) -> Unit,
+    ): MergedVoiceResult {
+        val lines = AudioDramaParser.parseScript(scriptText)
+        if (lines.isEmpty()) {
+            throw IllegalStateException("ডায়ালগ স্ক্রিপ্ট লিখুন (যেমন: রফিক: কে ওখানে?)")
+        }
+
+        val pcmSegments = mutableListOf<PcmVoiceSegment>()
+        lines.forEachIndexed { idx, line ->
+            currentCoroutineContext().ensureActive()
+            val persona = speakerVoices[line.speaker] ?: fallbackVoice
+            onProgress("সংলাপ ${idx + 1}/${lines.size} (${line.speaker} • ${persona.nameBn}) তৈরি হচ্ছে...")
+
+            val directedPrompt = """
+                ${style.directorNote}
+                ${intensity.pacingNote}
+                You are performing the role of character "${line.speaker}" in a Bengali audio drama.
+                Express natural emotion matching this dialogue line with clear Bengali diction.
+                Speak ONLY the line below aloud without speaking the character name or instructions:
+
+                ${line.text}
+            """.trimIndent()
+
+            val (pcmBytes, sampleRate) = synthesizeChunkAudio(
+                voiceId = persona.id,
+                promptText = directedPrompt,
+                onStatus = onProgress,
+            )
+            pcmSegments.add(
+                PcmVoiceSegment(
+                    text = "${line.speaker}: ${line.text}",
+                    pcmBytes = pcmBytes,
+                    sampleRate = sampleRate,
+                )
+            )
+        }
+
+        onProgress("নাটকীয় MP3 এবং সিঙ্ক করা SRT জুড়ে দেওয়া হচ্ছে...")
+        return Mp3Converter.mergeSegmentsWithExactSrt(pcmSegments, pauseBetweenMs = 260L)
+    }
+
+    @OptIn(PublicPreviewAPI::class)
+    private suspend fun synthesizeChunkAudio(
+        voiceId: String,
+        promptText: String,
+        onStatus: (String) -> Unit,
+    ): Pair<ByteArray, Int> {
+        return runWithKeyPoolOrFirebase(
+            onStatus = onStatus,
+            restCall = { apiKey ->
+                // Strictly use the selected Gemini 3.8 TTS model — NO fallback to older 2.5 TTS!
+                // If quota runs out on this account, runWithKeyPoolOrFirebase switches to the next user API key.
+                val ttsModel = currentTtsModelId()
+                onStatus("ভয়েস মডেল: $ttsModel")
+                val finalAudio = DirectGeminiRestClient.generateSpeechAudio(
+                    apiKey = apiKey,
+                    modelName = ttsModel,
+                    voiceName = voiceId,
+                    promptText = promptText,
+                    useVoiceField = true,
+                )
+                Mp3Converter.extractPcm16(finalAudio.audioBytes, finalAudio.mimeType)
+            },
+            firebaseCall = {
+                val ttsConfig = generationConfig {
+                    responseModalities = listOf(ResponseModality.AUDIO)
+                    speechConfig = SpeechConfig(voice = Voice(voiceId))
+                }
+                val ttsModel = Firebase.ai.generativeModel(
+                    modelName = "gemini-3.1-flash-tts-preview",
+                    generationConfig = ttsConfig,
+                )
+                val audioPart = withTimeout(TTS_TIMEOUT_MS) {
+                    val response = ttsModel.generateContent(promptText)
+                    response.candidates
+                        .asSequence()
+                        .flatMap { it.content.parts.asSequence() }
+                        .filterIsInstance<InlineDataPart>()
+                        .firstOrNull {
+                            it.mimeType.startsWith("audio/", ignoreCase = true) || it.inlineData.isNotEmpty()
+                        }
+                }
+                if (audioPart == null || audioPart.inlineData.isEmpty()) {
+                    throw IllegalStateException("ভয়েস অডিও জেনারেট হয়নি। আবার চেষ্টা করুন।")
+                }
+                Mp3Converter.extractPcm16(audioPart.inlineData, audioPart.mimeType)
+            },
         )
+    }
 
-        val directedPrompt = """
-            ${style.directorNote}
-            Read the following script aloud naturally in Bengali (or the language of the script), without reading these instructions:
+    /**
+     * Generates a complete YouTube / Reels SEO Content Pack (hooks, titles, description,
+     * hashtags, timestamped chapters, and thumbnail ideas) strictly in Bengali.
+     */
+    suspend fun generateCreatorContentPack(
+        titleHint: String,
+        cues: List<SrtCue>,
+        fallbackScript: String,
+        onProgress: (String) -> Unit,
+    ): CreatorContentPack {
+        val transcript = if (cues.isNotEmpty()) {
+            cues.take(120).joinToString("\n") { "[${SrtEngine.formatClockShort(it.startMs)}] ${it.text.replace('\n', ' ')}" }
+        } else {
+            fallbackScript.take(4500)
+        }
+        if (transcript.isBlank()) {
+            throw IllegalStateException("কন্টেন্ট প্যাক তৈরির জন্য আগে SRT বা গল্পের স্ক্রিপ্ট দিন।")
+        }
+        onProgress("YouTube/Reels হুক, টাইটেল, SEO ও চ্যাপ্টার তৈরি হচ্ছে...")
 
-            $scriptText
+        val prompt = """
+            You are a top Bengali YouTube & Reels/Shorts growth strategist.
+            Based on the title hint and timestamped Bengali script below, generate a complete, high-retention Bengali creator content pack.
+            Rules:
+            - Output strictly valid JSON matching the schema.
+            - All hooks, titles, description, chapters, and thumbnailIdeas MUST be in natural, engaging Bengali (বাংলা).
+            - Provide 3 punchy opening hooks (first 3 seconds), 5 clickable titles, 1 SEO description (3-5 lines), 8 relevant hashtags (Bengali/English mix ok), 4-6 YouTube chapters formatted like "00:00 ভূমিকা" using real timestamps from the transcript, and 3 visual thumbnail ideas.
+            Title hint: $titleHint
+            Transcript:
+            $transcript
         """.trimIndent()
 
-        return withTimeout(TTS_TIMEOUT_MS) {
-            val response = ttsModel.generateContent(directedPrompt)
-            val audioPart = response.candidates
-                .asSequence()
-                .flatMap { it.content.parts.asSequence() }
-                .filterIsInstance<InlineDataPart>()
-                .firstOrNull { it.mimeType.startsWith("audio/", ignoreCase = true) || it.inlineData.isNotEmpty() }
+        val jsonText = runWithKeyPoolOrFirebase(
+            onStatus = onProgress,
+            restCall = { apiKey ->
+                DirectGeminiRestClient.generateJsonText(
+                    apiKey = apiKey,
+                    modelName = currentTextModelId(),
+                    promptText = prompt,
+                    responseSchema = restContentPackSchema,
+                )
+            },
+            firebaseCall = {
+                runWithFallback(contentPackModel, fallbackContentPackModel) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { buffer.append(it.text.orEmpty()) }
+                    buffer.toString()
+                }
+            },
+        )
 
-            if (audioPart == null || audioPart.inlineData.isEmpty()) {
-                throw IllegalStateException("ভয়েস অডিও জেনারেট হয়নি। ছোট স্ক্রিপ্ট দিয়ে আবার চেষ্টা করুন।")
-            }
-
-            WavEncoder.ensureWavFormat(audioPart.inlineData, audioPart.mimeType)
+        val root = JSONObject(jsonText)
+        fun readList(key: String): List<String> {
+            val arr = root.optJSONArray(key) ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotEmpty() } }
         }
+
+        val chapters = readList("chapters").ifEmpty { SrtEngine.generateBasicChapters(cues) }
+        return CreatorContentPack(
+            hooks = readList("hooks"),
+            titles = readList("titles"),
+            description = root.optString("description", "").trim(),
+            hashtags = readList("hashtags"),
+            chapters = chapters,
+            thumbnailIdeas = readList("thumbnailIdeas"),
+        )
     }
 
     private fun parseChunkCues(
@@ -459,13 +957,8 @@ class StudioAiRepository {
 
             var relStart = obj.optLong("startMs", prevRelEnd).coerceAtLeast(0L)
             var relEnd = obj.optLong("endMs", relStart + 2000L).coerceAtLeast(relStart + 300L)
-
-            if (relStart < prevRelEnd) {
-                relStart = prevRelEnd
-            }
-            if (relEnd <= relStart + 200L) {
-                relEnd = relStart + 1500L
-            }
+            if (relStart < prevRelEnd) relStart = prevRelEnd
+            if (relEnd <= relStart + 200L) relEnd = relStart + 1500L
             if (chunkDurationMs > 0L) {
                 relStart = relStart.coerceAtMost((chunkDurationMs - 250L).coerceAtLeast(0L))
                 relEnd = relEnd.coerceIn(relStart + 250L, chunkDurationMs)
@@ -490,7 +983,6 @@ class StudioAiRepository {
         val sorted = cues.sortedBy { it.startMs }
         val normalized = mutableListOf<SrtCue>()
         var prevEnd = 0L
-
         for (cue in sorted) {
             var startMs = cue.startMs.coerceAtLeast(prevEnd)
             var endMs = cue.endMs.coerceAtLeast(startMs + 250L)
@@ -504,10 +996,142 @@ class StudioAiRepository {
         return SrtEngine.renumber(normalized)
     }
 
+    /**
+     * Multi-turn Bengali Creator Studio Chat assistant with reusable Skill instructions,
+     * Character profile demos, default language, and multimodal file/image attachments.
+     * Returns Pair(replyText, actualModelUsed).
+     */
+    suspend fun chatWithCreatorAssistant(
+        history: List<StudioChatMessage>,
+        userMessage: String,
+        currentSrtContext: String,
+        attachments: List<ChatAttachment> = emptyList(),
+        activeSkill: VideoSkillPreset? = null,
+        activeCharacter: CharacterProfile? = null,
+        providerOverride: AiProvider? = null,
+        modelOverride: String? = null,
+        onStatus: (String) -> Unit,
+    ): Pair<String, String> {
+        val selectedProvider = providerOverride ?: currentTextProvider()
+        val modelUsed = modelOverride?.takeIf { it.isNotBlank() } ?: currentTextModelId()
+        val lang = currentLanguage()
+        val recentTurns = history.takeLast(8).joinToString("\n") { msg ->
+            if (msg.isUser) "User: ${msg.text}" else "Assistant: ${msg.text}"
+        }
+        val srtNote = if (currentSrtContext.isNotBlank()) {
+            "\nCurrent project subtitle/script excerpt:\n${currentSrtContext.take(1600)}\n"
+        } else ""
+
+        val textFileBlocks = attachments.filter { it.isTextFile && it.textContent.isNotBlank() }
+            .joinToString("\n\n") { file ->
+                "[Attached file: ${file.displayName}]\n${file.textContent.take(6000)}"
+            }
+        val binaryParts = attachments.filter { !it.isTextFile && it.binaryBytes.isNotEmpty() }
+            .map { it.mimeType to it.binaryBytes }
+
+        val fullPrompt = buildString {
+            appendLine("You are Shruti Studio's expert storytelling & video creation director.")
+            appendLine("Default output language: $lang. Reply warmly and concisely in $lang unless the user asks otherwise.")
+            appendLine("When writing a story or narration script, output clean spoken text ready to send directly to Gemini 3.8 TTS voiceover (use natural punctuation । , … ? ! and optional tags like <short pause>, <sigh>, <laugh>). For dialogue scripts, format lines as 'চরিত্র: সংলাপ'.")
+            if (activeSkill != null) {
+                appendLine("\n[ACTIVE VIDEO/STORY SKILL — ${activeSkill.name}]")
+                appendLine(activeSkill.instructions)
+                appendLine("Follow this skill blueprint strictly for structure, pacing, tone, and formatting.")
+            }
+            if (activeCharacter != null) {
+                appendLine("\n[ACTIVE CHARACTER DEMO — ${activeCharacter.name} (Voice: ${activeCharacter.defaultVoiceId})]")
+                appendLine(activeCharacter.description)
+                appendLine("Keep this character's personality, speech style, and perspective consistent.")
+            }
+            if (textFileBlocks.isNotBlank()) {
+                appendLine("\n[REFERENCE / DEMO FILES ATTACHED BY USER]")
+                appendLine(textFileBlocks)
+            }
+            if (binaryParts.isNotEmpty()) {
+                appendLine("\n[${binaryParts.size} visual/audio demo attachment(s) provided—analyze them carefully as reference for character, mood, or video script.]")
+            }
+            if (srtNote.isNotBlank()) appendLine(srtNote)
+            if (recentTurns.isNotBlank()) {
+                appendLine("Recent conversation:")
+                appendLine(recentTurns)
+            }
+            appendLine("User: $userMessage")
+            appendLine("Assistant:")
+        }
+
+        // Non-Gemini providers (Groq, OpenRouter, Claude) run directly via MultiProviderAiClient
+        if (selectedProvider != AiProvider.GEMINI && binaryParts.isEmpty()) {
+            val (textReply, effectiveLabel) = runTextAcrossProviders(
+                preferredProvider = selectedProvider,
+                preferredModel = modelUsed,
+                promptText = fullPrompt,
+                systemPrompt = "You are Shruti Studio's expert storytelling & 2D animation director. Always reply in $lang.",
+                maxTokens = 4096,
+                onStatus = onStatus,
+            )
+            if (textReply.isBlank()) {
+                throw IllegalStateException("AI থেকে কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।")
+            }
+            return textReply to effectiveLabel
+        }
+
+        val geminiModel = if (selectedProvider == AiProvider.GEMINI) modelUsed else AiProvider.GEMINI.defaultModelId
+        val reply = runWithKeyPoolOrFirebase(
+            onStatus = onStatus,
+            restCall = { apiKey ->
+                onStatus("মডেল চলছে: Gemini • $geminiModel")
+                if (binaryParts.isNotEmpty()) {
+                    DirectGeminiRestClient.generateMultimodalText(
+                        apiKey = apiKey,
+                        modelName = geminiModel,
+                        promptText = fullPrompt,
+                        binaryParts = binaryParts,
+                    ).trim()
+                } else {
+                    DirectGeminiRestClient.generatePlainText(
+                        apiKey = apiKey,
+                        modelName = geminiModel,
+                        promptText = fullPrompt,
+                    ).trim()
+                }
+            },
+            firebaseCall = {
+                val multimodalPrompt = if (binaryParts.isNotEmpty()) {
+                    content {
+                        binaryParts.forEach { (mime, bytes) -> inlineData(bytes, mime) }
+                        text(fullPrompt)
+                    }
+                } else {
+                    content { text(fullPrompt) }
+                }
+                runWithFallback(primaryTextModel, fallbackTextModel) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(multimodalPrompt).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            buffer.append(delta)
+                            onStatus("উত্তর লেখা হচ্ছে...")
+                        }
+                    }
+                    buffer.toString().trim()
+                }
+            },
+        )
+        if (reply.isBlank()) {
+            throw IllegalStateException("AI থেকে কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।")
+        }
+        val effectiveLabel = if (apiKeyManager.hasEnabledUserKeys(AiProvider.GEMINI)) {
+            "Gemini • $geminiModel"
+        } else {
+            "gemini-4-hydrogen (Firebase)"
+        }
+        return reply to effectiveLabel
+    }
+
     private fun ensureFirebaseReady() {
         if (!isFirebaseReady()) {
             throw IllegalStateException(
-                "এই APK-তে Firebase কনফিগারেশন (app/google-services.json) নেই। GitHub Secrets-এ GOOGLE_SERVICES_JSON যুক্ত করে APK পুনরায় বিল্ড করুন অথবা AI Studio থেকে সরাসরি চালান।"
+                "কোনো Gemini API Key যোগ করা নেই এবং এই APK-তে Firebase কনফিগারেশনও নেই। নিচের 'সেটিংস' ট্যাব থেকে আপনার ফ্রি Google AI Studio API Key যোগ করুন।"
             )
         }
     }

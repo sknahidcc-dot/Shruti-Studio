@@ -46,7 +46,11 @@ object FileStorageHelper {
             )
         }
 
-    suspend fun saveVoiceBytes(
+    /**
+     * Saves combined storytelling WAV bytes and encodes them to a real 128kbps MP3 file.
+     * Falls back cleanly to WAV only if the MP3 encoder unexpectedly fails.
+     */
+    suspend fun saveVoiceAsMp3(
         context: Context,
         title: String,
         wavBytes: ByteArray,
@@ -56,10 +60,23 @@ object FileStorageHelper {
             .trim('_')
             .take(24)
             .ifBlank { "story_voice" }
-        val file = File(voicesDir(context), "${safeBase}_${System.currentTimeMillis()}.wav")
-        file.writeBytes(wavBytes)
-        val durationMs = readDurationMs(file.absolutePath)
-        file.absolutePath to durationMs
+        val stamp = System.currentTimeMillis()
+        val tempWav = File(exportsCacheDir(context), "${safeBase}_$stamp.wav")
+        val targetMp3 = File(voicesDir(context), "${safeBase}_$stamp.mp3")
+
+        tempWav.writeBytes(wavBytes)
+        val encoded = Mp3Converter.encodeWavToMp3(tempWav, targetMp3, bitrateKbps = 128)
+        if (encoded) {
+            tempWav.delete()
+            val durationMs = readDurationMs(targetMp3.absolutePath)
+            targetMp3.absolutePath to durationMs
+        } else {
+            val fallbackWav = File(voicesDir(context), "${safeBase}_$stamp.wav")
+            tempWav.copyTo(fallbackWav, overwrite = true)
+            tempWav.delete()
+            val durationMs = readDurationMs(fallbackWav.absolutePath)
+            fallbackWav.absolutePath to durationMs
+        }
     }
 
     suspend fun readTextFromUri(context: Context, uri: Uri): Pair<String, String> =
@@ -108,14 +125,30 @@ object FileStorageHelper {
     fun shareAudioFile(context: Context, filePath: String, title: String) {
         val file = File(filePath)
         if (!file.exists()) return
+        val mime = if (file.extension.equals("mp3", ignoreCase = true)) "audio/mpeg" else "audio/wav"
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "audio/wav"
+            type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_TITLE, title)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "ভয়েস অডিও শেয়ার করুন"))
+    }
+
+    fun videosDir(context: Context): File = File(context.filesDir, "studio_videos").apply { mkdirs() }
+
+    fun shareVideoFile(context: Context, filePath: String, title: String) {
+        val file = File(filePath)
+        if (!file.exists()) return
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "MP4 ভিডিও শেয়ার করুন"))
     }
 
     fun readDurationMs(filePath: String): Long {
@@ -133,7 +166,20 @@ object FileStorageHelper {
         }
     }
 
-    private fun queryDisplayName(context: Context, uri: Uri): String? {
+    fun shareTextFile(context: Context, fileName: String, text: String, mimeType: String, chooserTitle: String) {
+        val file = File(exportsCacheDir(context), fileName)
+        file.writeText(text, Charsets.UTF_8)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, fileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, chooserTitle))
+    }
+
+    fun queryDisplayName(context: Context, uri: Uri): String? {
         return try {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { cursor ->

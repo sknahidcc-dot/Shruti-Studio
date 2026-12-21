@@ -350,4 +350,129 @@ object SrtEngine {
             )
         }
     }
+
+    /**
+     * Formats cues into WebVTT (.vtt) for YouTube, HTML5 video players, and web editors.
+     */
+    fun formatVtt(cues: List<SrtCue>): String {
+        val normalized = renumber(cues.sortedBy { it.startMs })
+        return buildString {
+            appendLine("WEBVTT")
+            appendLine()
+            normalized.forEachIndexed { idx, cue ->
+                append(formatTimestamp(cue.startMs).replace(',', '.'))
+                append(" --> ")
+                append(formatTimestamp(cue.endMs).replace(',', '.'))
+                append('\n')
+                append(cue.text.trim())
+                append('\n')
+                if (idx < normalized.lastIndex) append('\n')
+            }
+        }
+    }
+
+    /**
+     * Formats cues into synced lyric format (.lrc) for music/poetry/Reels players.
+     */
+    fun formatLrc(cues: List<SrtCue>): String {
+        val normalized = cues.sortedBy { it.startMs }
+        return normalized.joinToString("\n") { cue ->
+            val safe = cue.startMs.coerceAtLeast(0L)
+            val minutes = safe / 60_000L
+            val seconds = (safe % 60_000L) / 1000L
+            val centis = (safe % 1000L) / 10L
+            val stamp = String.format(Locale.US, "[%02d:%02d.%02d]", minutes, seconds, centis)
+            "$stamp ${cue.text.replace('\n', ' ').trim()}"
+        }
+    }
+
+    /**
+     * Formats cues into a clean readable script/transcript (.txt).
+     */
+    fun formatPlainText(cues: List<SrtCue>): String {
+        return cues.sortedBy { it.startMs }
+            .map { it.text.replace('\n', ' ').trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
+
+    /**
+     * Converts subtitles into fast-paced short-form Reels/Shorts/TikTok captions (2-4 words per cue)
+     * preserving exact proportional timing across each original cue.
+     */
+    fun convertToShortFormReels(cues: List<SrtCue>, maxWordsPerCue: Int = 3): List<SrtCue> {
+        val out = mutableListOf<SrtCue>()
+        val safeMax = maxWordsPerCue.coerceIn(2, 5)
+        for (cue in cues.sortedBy { it.startMs }) {
+            val words = cue.text.replace('\n', ' ').trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+            if (words.size <= safeMax) {
+                out.add(cue)
+                continue
+            }
+            val groups = words.chunked(safeMax).map { it.joinToString(" ") }
+            val totalChars = groups.sumOf { max(1, it.length) }.toDouble()
+            val spanMs = (cue.endMs - cue.startMs).coerceAtLeast(groups.size * 250L)
+            var cursor = cue.startMs
+            groups.forEachIndexed { idx, groupText ->
+                val share = (max(1, groupText.length) / totalChars) * spanMs
+                val end = if (idx == groups.lastIndex) {
+                    cue.endMs.coerceAtLeast(cursor + 200L)
+                } else {
+                    (cursor + share.toLong()).coerceIn(cursor + 200L, cue.endMs.coerceAtLeast(cursor + 200L))
+                }
+                out.add(
+                    SrtCue(
+                        id = nextId(),
+                        index = out.size + 1,
+                        startMs = cursor,
+                        endMs = end,
+                        text = groupText,
+                    )
+                )
+                cursor = end
+            }
+        }
+        return renumber(out)
+    }
+
+    /**
+     * Formats subtitles for comfortable YouTube horizontal reading (up to 2 balanced lines per cue).
+     */
+    fun convertToYouTubeFormat(cues: List<SrtCue>, maxCharsPerLine: Int = 40): List<SrtCue> {
+        return renumber(
+            cues.sortedBy { it.startMs }.map { cue ->
+                val flat = cue.text.replace('\n', ' ').trim()
+                if (flat.length <= maxCharsPerLine) {
+                    cue.copy(text = flat)
+                } else {
+                    val words = flat.split(Regex("""\s+"""))
+                    val mid = words.size / 2
+                    val line1 = words.take(mid).joinToString(" ")
+                    val line2 = words.drop(mid).joinToString(" ")
+                    cue.copy(text = "$line1\n$line2")
+                }
+            }
+        )
+    }
+
+    /**
+     * Generates clean baseline YouTube chapter timestamps from cue intervals.
+     */
+    fun generateBasicChapters(cues: List<SrtCue>, targetCount: Int = 5): List<String> {
+        if (cues.isEmpty()) return emptyList()
+        val sorted = cues.sortedBy { it.startMs }
+        val step = (sorted.size / targetCount.coerceAtLeast(1)).coerceAtLeast(1)
+        val lines = mutableListOf<String>()
+        var idx = 0
+        while (idx < sorted.size && lines.size < targetCount) {
+            val cue = if (idx == 0) sorted.first() else sorted[idx]
+            val secTotal = (if (idx == 0) 0L else cue.startMs) / 1000L
+            val mins = secTotal / 60L
+            val secs = secTotal % 60L
+            val titleSnippet = cue.text.replace('\n', ' ').trim().take(36)
+            lines.add(String.format(Locale.US, "%02d:%02d %s", mins, secs, titleSnippet))
+            idx += step
+        }
+        return lines
+    }
 }

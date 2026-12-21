@@ -72,6 +72,7 @@ fun ProjectsScreen(
     onDeleteProject: (SavedProject) -> Unit,
     onPlayVoiceClip: (GeneratedVoiceClip) -> Unit,
     onExportVoiceClip: (GeneratedVoiceClip) -> Unit,
+    onExportVoiceClipSrt: (GeneratedVoiceClip) -> Unit,
     onOpenVoiceClipInEditor: (GeneratedVoiceClip) -> Unit,
     onDeleteVoiceClip: (GeneratedVoiceClip) -> Unit,
     modifier: Modifier = Modifier,
@@ -250,7 +251,7 @@ fun ProjectsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "${clip.voiceLabelBn} • ${clip.styleLabelBn} • ${SrtEngine.formatClockShort(clip.durationMs)}",
+                                    text = "${if (clip.filePath.endsWith(".mp3", true)) "MP3" else "WAV"} • ${clip.voiceLabelBn} • ${SrtEngine.formatClockShort(clip.durationMs)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = WaveformTeal,
                                     maxLines = 1,
@@ -260,8 +261,11 @@ fun ProjectsScreen(
                             IconButton(onClick = { onOpenVoiceClipInEditor(clip) }) {
                                 Icon(Icons.Rounded.OpenInNew, contentDescription = "এডিটরে খুলুন", tint = WaveformTeal)
                             }
+                            IconButton(onClick = { onExportVoiceClipSrt(clip) }) {
+                                Icon(Icons.Rounded.Subtitles, contentDescription = "SRT ডাউনলোড", tint = WaveformTeal)
+                            }
                             IconButton(onClick = { onExportVoiceClip(clip) }) {
-                                Icon(Icons.Rounded.FileDownload, contentDescription = "সেভ WAV", tint = SignalAmber)
+                                Icon(Icons.Rounded.FileDownload, contentDescription = "MP3 ডাউনলোড", tint = SignalAmber)
                             }
                             IconButton(onClick = { onDeleteVoiceClip(clip) }) {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "মুছুন", tint = CoralPulse.copy(alpha = 0.85f))
