@@ -1,7 +1,10 @@
 package com.example.data.ai
 
+import android.content.Context
 import android.util.Log
 import com.example.appcheck.isFirebaseReady
+import com.example.data.audio.AudioChunk
+import com.example.data.audio.AudioChunker
 import com.example.data.audio.WavEncoder
 import com.example.domain.model.AiTranscribeMode
 import com.example.domain.model.AudioTrackInfo
@@ -33,13 +36,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
-import java.io.File
 
 private const val TAG = "StudioAiRepository"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-private const val TTS_TIMEOUT_MS = 55_000L
-private const val MAX_INLINE_AUDIO_BYTES = 18L * 1024L * 1024L
+private const val PRIMARY_CHUNK_TIMEOUT_MS = 55_000L
+private const val FALLBACK_CHUNK_TIMEOUT_MS = 65_000L
+private const val TTS_TIMEOUT_MS = 90_000L
+private const val POLISH_BATCH_SIZE = 25
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -63,17 +65,17 @@ class StudioAiRepository {
                 items = Schema.obj(
                     properties = mapOf(
                         "startMs" to Schema.integer(
-                            description = "Subtitle start timestamp in integer milliseconds from beginning of audio"
+                            description = "Subtitle start timestamp in integer milliseconds relative to THIS audio clip beginning (0 ms)"
                         ),
                         "endMs" to Schema.integer(
-                            description = "Subtitle end timestamp in integer milliseconds, strictly greater than startMs"
+                            description = "Subtitle end timestamp in integer milliseconds relative to THIS audio clip beginning, strictly greater than startMs"
                         ),
                         "text" to Schema.string(
                             description = "Natural Bengali subtitle text in proper Bengali script (বাংলা)"
                         ),
                     )
                 ),
-                description = "Ordered list of synchronized subtitle cues covering the entire audio"
+                description = "Ordered list of synchronized subtitle cues covering the entire audio clip"
             )
         )
     )
@@ -140,13 +142,15 @@ class StudioAiRepository {
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        primaryTimeoutMs: Long = PRIMARY_CHUNK_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_CHUNK_TIMEOUT_MS,
         block: suspend (GenerativeModel) -> T,
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(primaryTimeoutMs) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            Log.w(TAG, "Primary model timed out after ${primaryTimeoutMs}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -155,34 +159,96 @@ class StudioAiRepository {
             }
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return withTimeout(fallbackTimeoutMs) { block(fallback) }
     }
 
     /**
-     * Generates accurate, timestamped Bengali SRT subtitle cues directly from an audio file.
+     * Transcribes audio of ANY length (2m, 10m, 15m+) into synchronized Bengali SRT cues
+     * by automatically slicing into compact 40s 16kHz mono WAV chunks and emitting live partial cues.
      */
     suspend fun generateBengaliSrtFromAudio(
+        context: Context,
         track: AudioTrackInfo,
         mode: AiTranscribeMode,
         onProgress: (String) -> Unit,
+        onPartialCues: (List<SrtCue>) -> Unit,
     ): List<SrtCue> = withContext(Dispatchers.IO) {
         ensureFirebaseReady()
-        val file = File(track.localPath)
-        if (!file.exists()) {
-            throw IllegalStateException("অডিও ফাইলটি খুঁজে পাওয়া যায়নি। আবার ইমপোর্ট করুন।")
-        }
-        val sizeBytes = file.length()
-        if (sizeBytes > MAX_INLINE_AUDIO_BYTES) {
-            val mb = String.format("%.1f", sizeBytes / (1024.0 * 1024.0))
-            throw IllegalStateException(
-                "ফাইলের সাইজ ${mb}MB, যা AI ইনলাইন সীমা (18MB) এর বেশি। দয়া করে MP3/M4A ফরম্যাটে ছোট ক্লিপ ব্যবহার করুন।"
+
+        onProgress("অডিওটি ছোট খণ্ডে প্রস্তুত করা হচ্ছে...")
+        val chunks = AudioChunker.sliceIntoChunks(
+            context = context,
+            filePath = track.localPath,
+            originalMime = track.mimeType,
+            totalDurationMs = track.durationMs,
+        )
+
+        val accumulatedCues = mutableListOf<SrtCue>()
+
+        for (chunk in chunks) {
+            currentCoroutineContext().ensureActive()
+            val label = if (chunks.size > 1) {
+                "খণ্ড ${chunk.index + 1}/${chunks.size}"
+            } else {
+                "অডিও"
+            }
+            onProgress("$label বিশ্লেষণ করে বাংলা SRT তৈরি হচ্ছে...")
+
+            val chunkCues = transcribeChunkWithAutoSplit(
+                chunk = chunk,
+                mode = mode,
+                allowSplit = true,
+                onProgress = { detail ->
+                    onProgress("$label: $detail")
+                },
             )
+
+            accumulatedCues.addAll(chunkCues)
+            val ordered = normalizeMergedCues(accumulatedCues, track.durationMs)
+            accumulatedCues.clear()
+            accumulatedCues.addAll(ordered)
+            onPartialCues(accumulatedCues.toList())
         }
 
-        val audioBytes = file.readBytes()
-        val mime = normalizeAudioMime(track.mimeType, file.extension)
-        val durationSec = if (track.durationMs > 0L) track.durationMs / 1000.0 else 0.0
+        if (accumulatedCues.isEmpty()) {
+            throw IllegalStateException("অডিওতে কোনো স্পষ্ট কথা শনাক্ত করা যায়নি।")
+        }
 
+        accumulatedCues.toList()
+    }
+
+    private suspend fun transcribeChunkWithAutoSplit(
+        chunk: AudioChunk,
+        mode: AiTranscribeMode,
+        allowSplit: Boolean,
+        onProgress: (String) -> Unit,
+    ): List<SrtCue> {
+        return try {
+            transcribeSingleChunk(chunk, mode, onProgress)
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (allowSplit) {
+                val halves = AudioChunker.splitChunkInHalf(chunk)
+                if (halves != null) {
+                    Log.w(TAG, "Chunk ${chunk.index + 1} timed out; auto-splitting in half and retrying")
+                    onProgress("বড় অংশটি দুই ভাগে ভাগ করে দ্রুত তৈরি করা হচ্ছে...")
+                    val first = transcribeChunkWithAutoSplit(halves.first, mode, allowSplit = false, onProgress)
+                    val second = transcribeChunkWithAutoSplit(halves.second, mode, allowSplit = false, onProgress)
+                    return first + second
+                }
+            }
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        }
+    }
+
+    private suspend fun transcribeSingleChunk(
+        chunk: AudioChunk,
+        mode: AiTranscribeMode,
+        onProgress: (String) -> Unit,
+    ): List<SrtCue> {
+        val durationSec = chunk.durationMs / 1000.0
         val modeInstruction = when (mode) {
             AiTranscribeMode.BENGALI_TRANSCRIBE ->
                 "Transcribe the spoken audio faithfully into natural Bengali script (বাংলা). Keep exact meaning, proper punctuation (।, ? , !), and conversational phrasing."
@@ -193,25 +259,22 @@ class StudioAiRepository {
         }
 
         val prompt = content {
-            inlineData(audioBytes, mime)
+            inlineData(chunk.bytes, chunk.mimeType)
             text(
                 buildString {
                     appendLine("You are an expert Bengali subtitle synchronization engineer.")
                     appendLine(modeInstruction)
-                    if (durationSec > 0.0) {
-                        appendLine("The total audio duration is approximately ${String.format("%.1f", durationSec)} seconds (${track.durationMs} ms). Never produce endMs exceeding ${track.durationMs} ms.")
-                    }
+                    appendLine("This audio clip is ${String.format("%.1f", durationSec)} seconds (${chunk.durationMs} ms) long.")
                     appendLine("Rules:")
                     appendLine("1. Output strictly valid JSON matching the schema.")
-                    appendLine("2. Every cue must have non-overlapping, strictly increasing integer startMs and endMs (endMs > startMs + 300).")
-                    appendLine("3. Align timestamps precisely with when each spoken phrase starts and ends in the audio.")
+                    appendLine("2. Timestamps MUST start from 0 ms relative to THIS clip beginning and never exceed ${chunk.durationMs} ms.")
+                    appendLine("3. Every cue must have non-overlapping, strictly increasing integer startMs and endMs (endMs > startMs + 300).")
                     appendLine("4. Write all subtitle text strictly in Bengali Unicode script (বাংলা).")
-                    appendLine("5. Keep each subtitle cue readable (2 to 6 seconds each) unless speech is very fast or short.")
+                    appendLine("5. Keep each subtitle cue readable (roughly 2 to 6 seconds each).")
+                    appendLine("6. If the clip contains only silence or music with no speech, return an empty cues array [].")
                 }
             )
         }
-
-        onProgress("অডিও বিশ্লেষণ করে বাংলা SRT তৈরি হচ্ছে...")
 
         val jsonText = runWithFallback(
             primary = primarySrtModel,
@@ -219,13 +282,13 @@ class StudioAiRepository {
         ) { model ->
             val buffer = StringBuilder()
             var chunkCount = 0
-            model.generateContentStream(prompt).collect { chunk ->
-                val delta = chunk.text
+            model.generateContentStream(prompt).collect { responseChunk ->
+                val delta = responseChunk.text
                 if (!delta.isNullOrEmpty()) {
                     buffer.append(delta)
                     chunkCount++
                     if (chunkCount % 3 == 0) {
-                        onProgress("টাইমকোড ও বাংলা লাইন সাজানো হচ্ছে... (${buffer.length} অক্ষর)")
+                        onProgress("লাইন সাজানো হচ্ছে... (${buffer.length} অক্ষর)")
                     }
                 }
             }
@@ -233,14 +296,14 @@ class StudioAiRepository {
         }
 
         if (jsonText.isBlank()) {
-            throw IllegalStateException("AI থেকে কোনো সাবটাইটেল পাওয়া যায়নি। আবার চেষ্টা করুন।")
+            return emptyList()
         }
 
-        parseCuesFromJson(jsonText, track.durationMs)
+        return parseChunkCues(jsonText, chunk.startOffsetMs, chunk.durationMs)
     }
 
     /**
-     * Polishes Bengali spelling, punctuation, and readability while preserving cue timestamps.
+     * Polishes Bengali spelling, punctuation, and readability in batches so long SRTs never time out.
      */
     suspend fun polishBengaliSrt(
         cues: List<SrtCue>,
@@ -249,34 +312,49 @@ class StudioAiRepository {
     ): List<SrtCue> {
         ensureFirebaseReady()
         if (cues.isEmpty()) return emptyList()
-        val inputJson = SrtEngine.toJson(cues)
 
-        val prompt = """
-            You are a Bengali subtitle proofreader and timing specialist.
-            Polish the Bengali spelling, grammar, punctuation (use proper দাড়ি '।'), and line readability of these subtitle cues.
-            Keep the exact same meaning and keep timestamps closely aligned (fix only obvious overlaps or negative durations).
-            Total audio duration ms: $audioDurationMs.
-            Input cues JSON:
-            $inputJson
-        """.trimIndent()
+        val batches = cues.chunked(POLISH_BATCH_SIZE)
+        val merged = mutableListOf<SrtCue>()
 
-        onProgress("বাংলা বানান ও টাইমিং পরিমার্জন করা হচ্ছে...")
+        batches.forEachIndexed { idx, batch ->
+            currentCoroutineContext().ensureActive()
+            onProgress(
+                if (batches.size > 1) {
+                    "বানান ও সিঙ্ক পরিমার্জন (${idx + 1}/${batches.size})..."
+                } else {
+                    "বাংলা বানান ও টাইমিং পরিমার্জন করা হচ্ছে..."
+                }
+            )
 
-        val jsonText = runWithFallback(
-            primary = primarySrtModel,
-            fallback = fallbackSrtModel,
-        ) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
+            val inputJson = SrtEngine.toJson(batch)
+            val prompt = """
+                You are a Bengali subtitle proofreader and timing specialist.
+                Polish the Bengali spelling, grammar, punctuation (use proper দাড়ি '।'), and line readability of these subtitle cues.
+                Preserve the exact absolute startMs and endMs timestamps closely (only fix obvious overlaps or negative durations).
+                Total audio duration ms: $audioDurationMs.
+                Input cues JSON:
+                $inputJson
+            """.trimIndent()
+
+            val jsonText = runWithFallback(
+                primary = primarySrtModel,
+                fallback = fallbackSrtModel,
+            ) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
             }
-            buffer.toString()
+
+            if (jsonText.isNotBlank()) {
+                merged.addAll(parseChunkCues(jsonText, offsetMs = 0L, chunkDurationMs = audioDurationMs))
+            } else {
+                merged.addAll(batch)
+            }
         }
 
-        if (jsonText.isBlank()) {
-            throw IllegalStateException("পরিমার্জিত SRT পাওয়া যায়নি।")
-        }
-        return parseCuesFromJson(jsonText, audioDurationMs)
+        return normalizeMergedCues(merged, audioDurationMs)
     }
 
     /**
@@ -364,47 +442,66 @@ class StudioAiRepository {
         }
     }
 
-    private fun parseCuesFromJson(jsonText: String, maxDurationMs: Long): List<SrtCue> {
+    private fun parseChunkCues(
+        jsonText: String,
+        offsetMs: Long,
+        chunkDurationMs: Long,
+    ): List<SrtCue> {
         val root = JSONObject(jsonText)
-        val arr = root.getJSONArray("cues")
+        val arr = root.optJSONArray("cues") ?: return emptyList()
         val rawCues = mutableListOf<SrtCue>()
-        var prevEnd = 0L
+        var prevRelEnd = 0L
 
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
             val text = obj.optString("text", "").trim()
             if (text.isEmpty()) continue
 
-            var startMs = obj.optLong("startMs", prevEnd).coerceAtLeast(0L)
-            var endMs = obj.optLong("endMs", startMs + 2000L).coerceAtLeast(startMs + 300L)
+            var relStart = obj.optLong("startMs", prevRelEnd).coerceAtLeast(0L)
+            var relEnd = obj.optLong("endMs", relStart + 2000L).coerceAtLeast(relStart + 300L)
 
-            if (startMs < prevEnd) {
-                startMs = prevEnd
+            if (relStart < prevRelEnd) {
+                relStart = prevRelEnd
             }
-            if (endMs <= startMs + 200L) {
-                endMs = startMs + 1500L
+            if (relEnd <= relStart + 200L) {
+                relEnd = relStart + 1500L
             }
-            if (maxDurationMs > 0L) {
-                startMs = startMs.coerceAtMost((maxDurationMs - 300L).coerceAtLeast(0L))
-                endMs = endMs.coerceIn(startMs + 250L, maxDurationMs)
+            if (chunkDurationMs > 0L) {
+                relStart = relStart.coerceAtMost((chunkDurationMs - 250L).coerceAtLeast(0L))
+                relEnd = relEnd.coerceIn(relStart + 250L, chunkDurationMs)
             }
-            prevEnd = endMs
+            prevRelEnd = relEnd
 
             rawCues.add(
                 SrtCue(
                     id = SrtEngine.nextId(),
                     index = rawCues.size + 1,
-                    startMs = startMs,
-                    endMs = endMs,
+                    startMs = offsetMs + relStart,
+                    endMs = offsetMs + relEnd,
                     text = text,
                 )
             )
         }
+        return rawCues
+    }
 
-        if (rawCues.isEmpty()) {
-            throw IllegalStateException("অডিওতে কোনো স্পষ্ট কথা শনাক্ত করা যায়নি।")
+    private fun normalizeMergedCues(cues: List<SrtCue>, maxDurationMs: Long): List<SrtCue> {
+        if (cues.isEmpty()) return emptyList()
+        val sorted = cues.sortedBy { it.startMs }
+        val normalized = mutableListOf<SrtCue>()
+        var prevEnd = 0L
+
+        for (cue in sorted) {
+            var startMs = cue.startMs.coerceAtLeast(prevEnd)
+            var endMs = cue.endMs.coerceAtLeast(startMs + 250L)
+            if (maxDurationMs > 0L) {
+                startMs = startMs.coerceAtMost((maxDurationMs - 250L).coerceAtLeast(0L))
+                endMs = endMs.coerceIn(startMs + 250L, maxDurationMs)
+            }
+            prevEnd = endMs
+            normalized.add(cue.copy(startMs = startMs, endMs = endMs))
         }
-        return SrtEngine.renumber(rawCues)
+        return SrtEngine.renumber(normalized)
     }
 
     private fun ensureFirebaseReady() {
@@ -412,20 +509,6 @@ class StudioAiRepository {
             throw IllegalStateException(
                 "এই APK-তে Firebase কনফিগারেশন (app/google-services.json) নেই। GitHub Secrets-এ GOOGLE_SERVICES_JSON যুক্ত করে APK পুনরায় বিল্ড করুন অথবা AI Studio থেকে সরাসরি চালান।"
             )
-        }
-    }
-
-    private fun normalizeAudioMime(mime: String, extension: String): String {
-        val lower = mime.lowercase()
-        return when {
-            lower.contains("wav") || extension.equals("wav", true) -> "audio/wav"
-            lower.contains("mpeg") || lower.contains("mp3") || extension.equals("mp3", true) -> "audio/mp3"
-            lower.contains("m4a") || lower.contains("mp4") || extension.equals("m4a", true) -> "audio/mp4"
-            lower.contains("aac") || extension.equals("aac", true) -> "audio/aac"
-            lower.contains("ogg") || extension.equals("ogg", true) -> "audio/ogg"
-            lower.contains("flac") || extension.equals("flac", true) -> "audio/flac"
-            lower.startsWith("audio/") -> lower
-            else -> "audio/mp3"
         }
     }
 }

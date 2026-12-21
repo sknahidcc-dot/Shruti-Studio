@@ -501,17 +501,13 @@ fun AiStatusBanner(
                     color = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.weight(1f),
                 )
-                if (!showSpinner) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "বন্ধ করুন",
-                            tint = accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                } else {
-                    Spacer(Modifier.width(12.dp))
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = if (showSpinner) "বাতিল করুন" else "বন্ধ করুন",
+                        tint = accent,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
         }

@@ -24,6 +24,7 @@ import com.example.domain.model.VoiceCatalog
 import com.example.domain.model.VoicePersona
 import com.example.domain.srt.SrtEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -87,6 +88,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private val undoStack = ArrayDeque<List<SrtCue>>()
     private val redoStack = ArrayDeque<List<SrtCue>>()
+    private var activeSyncAiJob: Job? = null
 
     val savedProjects: StateFlow<List<SavedProject>> = localRepo.observeProjects()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -426,23 +428,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             emitMessage("আগে একটি অডিও ফাইল ইমপোর্ট করুন।")
             return
         }
+        activeSyncAiJob?.cancel()
         val mode = _uiState.value.selectedTranscribeMode
         _uiState.update {
             it.copy(
                 showAiTranscribeSheet = false,
-                syncAiState = AiTaskState.Loading("অডিও প্রস্তুত করা হচ্ছে..."),
+                syncAiState = AiTaskState.Loading("অডিও খণ্ডে ভাগ করে প্রস্তুত করা হচ্ছে..."),
             )
         }
-        viewModelScope.launch {
+        pushUndoSnapshot()
+        activeSyncAiJob = viewModelScope.launch {
             try {
                 val cues = aiRepository.generateBengaliSrtFromAudio(
+                    context = context,
                     track = track,
                     mode = mode,
                     onProgress = { status ->
                         _uiState.update { it.copy(syncAiState = AiTaskState.Streaming(status)) }
                     },
+                    onPartialCues = { partial ->
+                        _uiState.update {
+                            it.copy(
+                                cues = partial,
+                                totalOffsetMs = 0L,
+                                loopingCueId = null,
+                            )
+                        }
+                    },
                 )
-                pushUndoSnapshot()
                 _uiState.update {
                     it.copy(
                         cues = cues,
@@ -455,11 +468,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 persistCurrentProject()
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI SRT generation timed out", e)
+                val savedCount = _uiState.value.cues.size
                 _uiState.update {
                     it.copy(
-                        syncAiState = AiTaskState.Error("সময় বেশি লেগেছে (Timeout)। ছোট অডিও ক্লিপ দিয়ে আবার চেষ্টা করুন।")
+                        syncAiState = AiTaskState.Error(
+                            if (savedCount > 0) {
+                                "একটি অংশে সময় শেষ হয়েছে। এখন পর্যন্ত তৈরি ${savedCount}টি লাইন সংরক্ষিত আছে—আবার চেষ্টা করুন।"
+                            } else {
+                                "নেটওয়ার্ক ধীর বা সময় বেশি লেগেছে। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।"
+                            }
+                        )
                     )
                 }
+                if (savedCount > 0) persistCurrentProject()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -469,6 +490,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         syncAiState = AiTaskState.Error(e.localizedMessage ?: "বাংলা SRT তৈরি করতে সমস্যা হয়েছে।")
                     )
                 }
+            } finally {
+                activeSyncAiJob = null
             }
         }
     }
@@ -479,12 +502,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             emitMessage("পরিমার্জন করার জন্য আগে SRT আনুন বা তৈরি করুন।")
             return
         }
+        activeSyncAiJob?.cancel()
         val duration = syncPlayer.durationMs.value.takeIf { it > 0L }
             ?: _uiState.value.audioTrack?.durationMs ?: 0L
         _uiState.update {
             it.copy(syncAiState = AiTaskState.Loading("বাংলা বানান ও সিঙ্ক পরীক্ষা হচ্ছে..."))
         }
-        viewModelScope.launch {
+        activeSyncAiJob = viewModelScope.launch {
             try {
                 val polished = aiRepository.polishBengaliSrt(
                     cues = cues,
@@ -513,11 +537,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(syncAiState = AiTaskState.Error(e.localizedMessage ?: "পরিমার্জন ব্যর্থ হয়েছে।"))
                 }
+            } finally {
+                activeSyncAiJob = null
             }
         }
     }
 
     fun dismissSyncAiBanner() {
+        activeSyncAiJob?.cancel()
+        activeSyncAiJob = null
         _uiState.update { it.copy(syncAiState = AiTaskState.Idle) }
     }
 

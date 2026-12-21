@@ -510,7 +510,7 @@ fun SyncEditorScreen(
                     )
                 }
                 Text(
-                    text = "অডিওর কথা বুঝে টাইমকোডসহ সাবটাইটেল তৈরি হবে। (সর্বোচ্চ ১৮ MB অডিও ফাইল)",
+                    text = "২ মিনিট হোক বা ১৫ মিনিট—বড় অডিও স্বয়ংক্রিয়ভাবে ৪০ সেকেন্ডের ছোট খণ্ডে ভাগ করে নিখুঁত বাংলা SRT তৈরি হবে।",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
