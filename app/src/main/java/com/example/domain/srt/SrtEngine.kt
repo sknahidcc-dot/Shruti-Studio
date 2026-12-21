@@ -1,0 +1,353 @@
+package com.example.domain.srt
+
+import com.example.domain.model.IssueSeverity
+import com.example.domain.model.SrtCue
+import com.example.domain.model.SyncIssue
+import com.example.domain.model.SyncReport
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+
+object SrtEngine {
+
+    private val TIME_LINE_REGEX = Regex(
+        """(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})"""
+    )
+
+    private var nextIdSeed = 1L
+
+    fun nextId(): Long = synchronized(this) {
+        System.nanoTime() xor (nextIdSeed++)
+    }
+
+    /**
+     * Parses raw SRT file content safely, stripping UTF-8 BOM and handling CRLF/LF line endings.
+     */
+    fun parse(rawContent: String): List<SrtCue> {
+        val cleaned = rawContent
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .trim()
+
+        if (cleaned.isEmpty()) return emptyList()
+
+        val blocks = cleaned.split(Regex("""\n{2,}"""))
+        val cues = mutableListOf<SrtCue>()
+        var fallbackIndex = 1
+
+        for (block in blocks) {
+            val lines = block.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
+            if (lines.isEmpty()) continue
+
+            val timeLineIdx = lines.indexOfFirst { TIME_LINE_REGEX.containsMatchIn(it) }
+            if (timeLineIdx == -1) continue
+
+            val match = TIME_LINE_REGEX.find(lines[timeLineIdx]) ?: continue
+            val startMs = parseTimestampMs(match.groupValues[1]) ?: continue
+            val endMs = parseTimestampMs(match.groupValues[2]) ?: continue
+
+            val indexValue = if (timeLineIdx > 0) {
+                lines[timeLineIdx - 1].trim().toIntOrNull() ?: fallbackIndex
+            } else {
+                fallbackIndex
+            }
+
+            val textLines = lines.drop(timeLineIdx + 1)
+            val text = textLines.joinToString("\n").trim()
+
+            cues.add(
+                SrtCue(
+                    id = nextId(),
+                    index = indexValue,
+                    startMs = startMs,
+                    endMs = endMs,
+                    text = text,
+                )
+            )
+            fallbackIndex++
+        }
+
+        return renumber(cues.sortedBy { it.startMs })
+    }
+
+    fun format(cues: List<SrtCue>): String {
+        val normalized = renumber(cues.sortedBy { it.startMs })
+        return buildString {
+            normalized.forEachIndexed { idx, cue ->
+                append(idx + 1)
+                append('\n')
+                append(formatTimestamp(cue.startMs))
+                append(" --> ")
+                append(formatTimestamp(cue.endMs))
+                append('\n')
+                append(cue.text.trim())
+                append('\n')
+                if (idx < normalized.lastIndex) {
+                    append('\n')
+                }
+            }
+        }
+    }
+
+    fun renumber(cues: List<SrtCue>): List<SrtCue> =
+        cues.mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
+
+    fun shiftAll(cues: List<SrtCue>, offsetMs: Long): List<SrtCue> =
+        renumber(
+            cues.map { cue ->
+                val newStart = (cue.startMs + offsetMs).coerceAtLeast(0L)
+                val duration = max(200L, cue.endMs - cue.startMs)
+                val newEnd = (cue.endMs + offsetMs).coerceAtLeast(newStart + min(200L, duration))
+                cue.copy(startMs = newStart, endMs = newEnd)
+            }
+        )
+
+    fun splitCue(cue: SrtCue): Pair<SrtCue, SrtCue> {
+        val midMs = cue.startMs + cue.durationMs / 2L
+        val words = cue.text.trim().split(Regex("""\s+"""))
+        val (firstText, secondText) = if (words.size >= 2) {
+            val midWord = words.size / 2
+            words.take(midWord).joinToString(" ") to words.drop(midWord).joinToString(" ")
+        } else {
+            cue.text.trim() to cue.text.trim()
+        }
+        val first = cue.copy(endMs = midMs.coerceAtLeast(cue.startMs + 250L), text = firstText)
+        val second = SrtCue(
+            id = nextId(),
+            index = cue.index + 1,
+            startMs = first.endMs,
+            endMs = max(cue.endMs, first.endMs + 250L),
+            text = secondText,
+        )
+        return first to second
+    }
+
+    fun mergeCues(first: SrtCue, second: SrtCue): SrtCue {
+        val mergedText = listOf(first.text.trim(), second.text.trim())
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+        return first.copy(
+            startMs = min(first.startMs, second.startMs),
+            endMs = max(first.endMs, second.endMs),
+            text = mergedText,
+        )
+    }
+
+    fun findActiveCueIndex(cues: List<SrtCue>, positionMs: Long): Int {
+        for (i in cues.indices) {
+            val cue = cues[i]
+            if (positionMs in cue.startMs..cue.endMs) return i
+        }
+        return -1
+    }
+
+    fun parseTimestampMs(raw: String): Long? {
+        val normalized = raw.trim().replace('.', ',')
+        val parts = normalized.split(':')
+        if (parts.size != 3) return null
+        val hours = parts[0].toLongOrNull() ?: return null
+        val minutes = parts[1].toLongOrNull() ?: return null
+        val secMillis = parts[2].split(',')
+        if (secMillis.size != 2) return null
+        val seconds = secMillis[0].toLongOrNull() ?: return null
+        val millisRaw = secMillis[1].padEnd(3, '0').take(3)
+        val millis = millisRaw.toLongOrNull() ?: return null
+        if (minutes !in 0..59 || seconds !in 0..59 || millis !in 0..999) return null
+        return (hours * 3600_000L) + (minutes * 60_000L) + (seconds * 1000L) + millis
+    }
+
+    fun formatTimestamp(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        val hours = safe / 3600_000L
+        val minutes = (safe % 3600_000L) / 60_000L
+        val seconds = (safe % 60_000L) / 1000L
+        val millis = safe % 1000L
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+    }
+
+    fun formatClockShort(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        val totalSeconds = safe / 1000L
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        val tenths = (safe % 1000L) / 100L
+        return if (hours > 0) {
+            String.format(Locale.US, "%d:%02d:%02d.%d", hours, minutes, seconds, tenths)
+        } else {
+            String.format(Locale.US, "%02d:%02d.%d", minutes, seconds, tenths)
+        }
+    }
+
+    fun analyzeSync(cues: List<SrtCue>, audioDurationMs: Long): SyncReport {
+        if (cues.isEmpty()) {
+            return SyncReport(
+                healthScore = 100,
+                issues = emptyList(),
+                totalCues = 0,
+                coveredDurationMs = 0L,
+                audioDurationMs = audioDurationMs,
+            )
+        }
+
+        val sorted = renumber(cues.sortedBy { it.startMs })
+        val issues = mutableListOf<SyncIssue>()
+        var penalty = 0
+
+        for (i in sorted.indices) {
+            val cue = sorted[i]
+            if (cue.endMs <= cue.startMs) {
+                issues.add(
+                    SyncIssue(
+                        cueIndex = cue.index,
+                        severity = IssueSeverity.ERROR,
+                        messageBn = "লাইন #${cue.index}: শেষ সময় শুরুর সময়ের চেয়ে আগে বা সমান",
+                    )
+                )
+                penalty += 18
+            } else if (cue.durationMs < 400L) {
+                issues.add(
+                    SyncIssue(
+                        cueIndex = cue.index,
+                        severity = IssueSeverity.WARNING,
+                        messageBn = "লাইন #${cue.index}: খুব অল্প সময় (${cue.durationMs}ms) স্ক্রিনে থাকবে",
+                    )
+                )
+                penalty += 6
+            }
+
+            if (cue.text.isBlank()) {
+                issues.add(
+                    SyncIssue(
+                        cueIndex = cue.index,
+                        severity = IssueSeverity.WARNING,
+                        messageBn = "লাইন #${cue.index}: সাবটাইটেল টেক্সট খালি",
+                    )
+                )
+                penalty += 8
+            } else if (cue.durationMs > 0L) {
+                val cps = cue.text.replace("\n", "").length / (cue.durationMs / 1000.0)
+                if (cps > 26.0) {
+                    issues.add(
+                        SyncIssue(
+                            cueIndex = cue.index,
+                            severity = IssueSeverity.WARNING,
+                            messageBn = "লাইন #${cue.index}: পড়ার গতি খুব বেশি (${String.format(Locale.US, "%.1f", cps)} অক্ষর/সে.)",
+                        )
+                    )
+                    penalty += 5
+                }
+            }
+
+            if (i < sorted.lastIndex) {
+                val next = sorted[i + 1]
+                if (cue.endMs > next.startMs + 20L) {
+                    val overlap = cue.endMs - next.startMs
+                    issues.add(
+                        SyncIssue(
+                            cueIndex = cue.index,
+                            severity = IssueSeverity.ERROR,
+                            messageBn = "লাইন #${cue.index} ও #${next.index}: ${overlap}ms ওভারল্যাপ করছে",
+                        )
+                    )
+                    penalty += 12
+                }
+            }
+
+            if (audioDurationMs > 0L && cue.endMs > audioDurationMs + 500L) {
+                val overMs = cue.endMs - audioDurationMs
+                issues.add(
+                    SyncIssue(
+                        cueIndex = cue.index,
+                        severity = IssueSeverity.ERROR,
+                        messageBn = "লাইন #${cue.index}: অডিওর দৈর্ঘ্যের চেয়ে ${overMs}ms বাইরে চলে গেছে",
+                    )
+                )
+                penalty += 14
+            }
+        }
+
+        val covered = sorted.last().endMs
+        val score = (100 - penalty).coerceIn(0, 100)
+        return SyncReport(
+            healthScore = score,
+            issues = issues,
+            totalCues = sorted.size,
+            coveredDurationMs = covered,
+            audioDurationMs = audioDurationMs,
+        )
+    }
+
+    fun toJson(cues: List<SrtCue>): String {
+        val arr = JSONArray()
+        cues.forEach { cue ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", cue.id)
+                    put("index", cue.index)
+                    put("startMs", cue.startMs)
+                    put("endMs", cue.endMs)
+                    put("text", cue.text)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    fun fromJson(json: String): List<SrtCue> {
+        if (json.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(json)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                SrtCue(
+                    id = obj.optLong("id", nextId()),
+                    index = obj.optInt("index", i + 1),
+                    startMs = obj.optLong("startMs", 0L),
+                    endMs = obj.optLong("endMs", 2000L),
+                    text = obj.optString("text", ""),
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Generates a clean initial timed SRT draft from a storytelling script using word count proportions.
+     */
+    fun createTimedDraftFromScript(script: String, totalDurationMs: Long): List<SrtCue> {
+        val cleaned = script.trim()
+        if (cleaned.isEmpty() || totalDurationMs <= 0L) return emptyList()
+
+        val rawSegments = cleaned
+            .split(Regex("""(?<=[।!?.])\s+|\n+"""))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        if (rawSegments.isEmpty()) return emptyList()
+        val totalChars = rawSegments.sumOf { max(1, it.length) }.toDouble()
+        var cursorMs = 0L
+
+        return rawSegments.mapIndexed { idx, segment ->
+            val share = (max(1, segment.length) / totalChars) * totalDurationMs
+            val startMs = cursorMs
+            val endMs = if (idx == rawSegments.lastIndex) {
+                totalDurationMs
+            } else {
+                (cursorMs + share.toLong()).coerceIn(startMs + 400L, totalDurationMs)
+            }
+            cursorMs = endMs
+            SrtCue(
+                id = nextId(),
+                index = idx + 1,
+                startMs = startMs,
+                endMs = endMs,
+                text = segment,
+            )
+        }
+    }
+}

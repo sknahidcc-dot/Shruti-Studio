@@ -1,0 +1,6 @@
+{
+  "name": "Shruti Studio",
+  "description": "AI-powered audio and Bengali SRT subtitle sync editor, auto-transcriber, and natural storytelling voice generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

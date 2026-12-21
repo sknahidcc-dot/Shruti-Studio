@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">Shruti Studio</string>
+    <string name="tab_sync_editor">সিঙ্ক এডিটর</string>
+    <string name="tab_voice_studio">ভয়েস স্টুডিও</string>
+    <string name="tab_projects">প্রজেক্ট</string>
+    <string name="action_import_audio">অডিও আনুন</string>
+    <string name="action_import_srt">SRT আনুন</string>
+    <string name="action_generate_ai_srt">AI বাংলা SRT</string>
+    <string name="action_export_srt">SRT সেভ</string>
+    <string name="action_share">শেয়ার</string>
+    <string name="action_undo">আনডু</string>
+    <string name="action_redo">রিডু</string>
+    <string name="cd_play_pause">প্লে বা পজ</string>
+    <string name="cd_rewind">৩ সেকেন্ড পিছনে</string>
+    <string name="cd_forward">৩ সেকেন্ড সামনে</string>
+    <string name="cd_loop_cue">বর্তমান লাইন লুপ</string>
+    <string name="cd_edit_cue">সাবটাইটেল এডিট করুন</string>
+    <string name="cd_delete_cue">সাবটাইটেল মুছুন</string>
+    <string name="cd_add_cue">নতুন সাবটাইটেল যোগ করুন</string>
+</resources>
