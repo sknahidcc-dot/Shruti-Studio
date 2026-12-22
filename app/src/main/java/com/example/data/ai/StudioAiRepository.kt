@@ -953,19 +953,11 @@ class StudioAiRepository(
             }
             onProgress(label)
 
-            val directedPrompt = """
-                ${style.directorNote}
-                ${intensity.pacingNote}
-                Deliver this as a deeply authentic human storyteller—conveying mood, natural breaths, subtle emotional pauses at punctuation (। , … ? !), and crystal-clear Bengali pronunciation.
-                Honor any inline vocal expression tags like <laugh>, <sigh>, or <short pause> naturally if present in the script.
-                Read ONLY the script text below aloud without reading these instructions:
-
-                $chunkText
-            """.trimIndent()
-
+            val styleDirection = buildTtsStyleMetadata(style, intensity)
             val (pcmBytes, sampleRate) = synthesizeChunkAudio(
                 voiceId = voice.id,
-                promptText = directedPrompt,
+                transcriptText = chunkText.trim(),
+                styleDirection = styleDirection,
                 onStatus = onProgress,
             )
             pcmSegments.add(PcmVoiceSegment(text = chunkText, pcmBytes = pcmBytes, sampleRate = sampleRate))
@@ -998,19 +990,11 @@ class StudioAiRepository(
             val persona = speakerVoices[line.speaker] ?: fallbackVoice
             onProgress("সংলাপ ${idx + 1}/${lines.size} (${line.speaker} • ${persona.nameBn}) তৈরি হচ্ছে...")
 
-            val directedPrompt = """
-                ${style.directorNote}
-                ${intensity.pacingNote}
-                You are performing the role of character "${line.speaker}" in a Bengali audio drama.
-                Express natural emotion matching this dialogue line with clear Bengali diction.
-                Speak ONLY the line below aloud without speaking the character name or instructions:
-
-                ${line.text}
-            """.trimIndent()
-
+            val styleDirection = buildTtsStyleMetadata(style, intensity)
             val (pcmBytes, sampleRate) = synthesizeChunkAudio(
                 voiceId = persona.id,
-                promptText = directedPrompt,
+                transcriptText = line.text.trim(),
+                styleDirection = styleDirection,
                 onStatus = onProgress,
             )
             pcmSegments.add(
@@ -1026,10 +1010,30 @@ class StudioAiRepository(
         return Mp3Converter.mergeSegmentsWithExactSrt(pcmSegments, pauseBetweenMs = 260L)
     }
 
+    private fun buildTtsStyleMetadata(style: StoryStyle, intensity: EmotionIntensity): String {
+        val styleCue = when (style) {
+            StoryStyle.WARM_STORY -> "warm, expressive Bengali storytelling"
+            StoryStyle.EMOTIONAL -> "deeply emotional, heartfelt, tender"
+            StoryStyle.DRAMATIC -> "dramatic, suspenseful, cinematic"
+            StoryStyle.ROMANTIC -> "soft, tender, intimate, gentle"
+            StoryStyle.INSPIRING -> "uplifting, confident, warm"
+            StoryStyle.DOCUMENTARY -> "calm, composed, steady narration"
+            StoryStyle.POETIC -> "soft, melodic, poetic recitation"
+            StoryStyle.JOYFUL -> "bright, warm, smiling, lively"
+        }
+        val pacingCue = when (intensity) {
+            EmotionIntensity.SOFT -> "slow, gentle pacing"
+            EmotionIntensity.NATURAL -> "natural balanced pacing"
+            EmotionIntensity.HIGH -> "highly expressive, rich emotional dynamics"
+        }
+        return "$styleCue, $pacingCue"
+    }
+
     @OptIn(PublicPreviewAPI::class)
     private suspend fun synthesizeChunkAudio(
         voiceId: String,
-        promptText: String,
+        transcriptText: String,
+        styleDirection: String,
         onStatus: (String) -> Unit,
     ): Pair<ByteArray, Int> {
         return runWithKeyPoolOrFirebase(
@@ -1043,7 +1047,8 @@ class StudioAiRepository(
                     apiKey = apiKey,
                     modelName = ttsModel,
                     voiceName = voiceId,
-                    promptText = promptText,
+                    promptText = transcriptText,
+                    styleDirection = styleDirection,
                     useVoiceField = true,
                 )
                 Mp3Converter.extractPcm16(finalAudio.audioBytes, finalAudio.mimeType)
@@ -1058,7 +1063,7 @@ class StudioAiRepository(
                     generationConfig = ttsConfig,
                 )
                 val audioPart = withTimeout(TTS_TIMEOUT_MS) {
-                    val response = ttsModel.generateContent(promptText)
+                    val response = ttsModel.generateContent(transcriptText)
                     response.candidates
                         .asSequence()
                         .flatMap { it.content.parts.asSequence() }

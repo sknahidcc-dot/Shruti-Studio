@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -25,7 +25,7 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Configure pre-installed Android SDK & accept licenses
+      - name: Configure Android SDK & accept licenses
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
@@ -35,8 +35,7 @@ jobs:
             echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
             yes | "$SDKMANAGER" --licenses > /dev/null || true
           else
-            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
-            exit 1
+            echo "::warning::sdkmanager not found under $SDK_ROOT/cmdline-tools; continuing with existing SDK."
           fi
 
       - name: Set up Gradle
@@ -50,6 +49,10 @@ jobs:
         run: |
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+            echo "Restored debug.keystore from GitHub Secret."
+          elif [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Restored debug.keystore from repository debug.keystore.base64."
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -66,30 +69,39 @@ jobs:
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             echo "Wrote app/google-services.json from GitHub Secret."
-          elif [ ! -f app/google-services.json ]; then
-            echo "::error::app/google-services.json is missing! Add the GOOGLE_SERVICES_JSON secret in GitHub repo Settings -> Secrets and variables -> Actions (or commit app/google-services.json), then re-run this workflow."
-            exit 1
-          else
+          elif [ -f app/google-services.json ]; then
             echo "Using app/google-services.json from repository."
+          else
+            echo "::warning::app/google-services.json not found. Continuing with MissingGoogleServicesStrategy.WARN (app works with user API keys in Settings)."
           fi
 
       - name: Build Debug APK
         run: |
-          if [ -f ./gradlew ]; then
+          if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x ./gradlew
             ./gradlew assembleDebug --no-daemon --stacktrace
           else
             gradle assembleDebug --no-daemon --stacktrace
           fi
 
-      - name: Prepare APK artifact
+      - name: Prepare APK output
         run: |
           mkdir -p apk-output
           cp app/build/outputs/apk/debug/app-debug.apk apk-output/Shruti-Studio.apk
 
-      - name: Upload Shruti Studio APK
+      - name: Upload Shruti Studio APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Shruti-Studio-APK
           path: apk-output/Shruti-Studio.apk
           retention-days: 30
+
+      - name: Publish direct APK download to Releases
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Shruti Studio Latest APK
+          body: "স্বয়ংক্রিয়ভাবে তৈরি সর্বশেষ Shruti Studio APK। নিচে থেকে সরাসরি `Shruti-Studio.apk` ডাউনলোড করে ইনস্টল করুন।"
+          files: apk-output/Shruti-Studio.apk
+          make_latest: 'true'

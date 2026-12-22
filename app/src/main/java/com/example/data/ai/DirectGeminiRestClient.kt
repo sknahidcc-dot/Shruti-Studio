@@ -214,6 +214,7 @@ object DirectGeminiRestClient {
         modelName: String,
         voiceName: String,
         promptText: String,
+        styleDirection: String = "",
         useVoiceField: Boolean = false,
         timeoutMs: Int = 90_000,
     ): RestAudioResult = withContext(Dispatchers.IO) {
@@ -225,27 +226,61 @@ object DirectGeminiRestClient {
                 JSONObject().put("voiceName", voiceName)
             )
         }
-        val body = JSONObject().apply {
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", promptText))
+
+        fun buildRequestBody(includeStyleMetadata: Boolean): JSONObject {
+            val partObj = JSONObject().put("text", promptText)
+            if (includeStyleMetadata && styleDirection.isNotBlank()) {
+                partObj.put(
+                    "speechMetadata",
+                    JSONObject().put("style", styleDirection.trim())
+                )
+            }
+            return JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(partObj))
                     )
                 )
-            )
-            put(
-                "generationConfig",
-                JSONObject()
-                    .put("responseModalities", JSONArray().put("AUDIO"))
-                    .put(
-                        "speechConfig",
-                        JSONObject().put("voiceConfig", voiceConfigObj)
-                    )
-            )
+                put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("responseModalities", JSONArray().put("AUDIO"))
+                        .put(
+                            "speechConfig",
+                            JSONObject().put("voiceConfig", voiceConfigObj)
+                        )
+                )
+            }
         }
-        val responseJson = postGenerateContent(apiKey, modelName, body, timeoutMs)
+
+        val responseJson = try {
+            postGenerateContent(
+                apiKey = apiKey,
+                modelName = modelName,
+                body = buildRequestBody(includeStyleMetadata = styleDirection.isNotBlank()),
+                timeoutMs = timeoutMs,
+            )
+        } catch (e: GeminiHttpException) {
+            val mentionsMetadata = e.statusCode == 400 && (
+                e.rawMessage.contains("speechMetadata", ignoreCase = true) ||
+                    e.rawMessage.contains("speech_metadata", ignoreCase = true) ||
+                    e.rawMessage.contains("Unknown name", ignoreCase = true)
+                )
+            if (styleDirection.isNotBlank() && mentionsMetadata) {
+                Log.w(TAG, "Model rejected speechMetadata; retrying with pure verbatim transcript text only.")
+                postGenerateContent(
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    body = buildRequestBody(includeStyleMetadata = false),
+                    timeoutMs = timeoutMs,
+                )
+            } else {
+                throw e
+            }
+        }
         extractAudio(responseJson)
     }
 
