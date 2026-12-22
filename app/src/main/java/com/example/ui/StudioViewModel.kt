@@ -479,10 +479,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.cues
         if (current.isEmpty()) return
         pushUndoSnapshot()
-        val reelsCues = SrtEngine.convertToShortFormReels(current, maxWordsPerCue = 3)
+        val reelsCues = SrtEngine.splitToNaturalShortCues(
+            cues = current,
+            maxWords = 6,
+            maxChars = 40,
+            maxDurationMs = 4_200L,
+            wrapAtChars = 22,
+        )
         _uiState.update { it.copy(cues = reelsCues, showExportFormatSheet = false) }
         persistCurrentProject()
-        emitMessage("Reels/Shorts ফরম্যাটে ${reelsCues.size}টি ছোট লাইন তৈরি হয়েছে!")
+        emitMessage("রিলস ফরম্যাটে ${reelsCues.size}টি ছোট (১–২ লাইন) সাবটাইটেল তৈরি হয়েছে!")
     }
 
     fun applyYouTubeCaptionFormat() {

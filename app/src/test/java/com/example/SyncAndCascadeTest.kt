@@ -150,4 +150,35 @@ class SyncAndCascadeTest {
         assertTrue(AiProvider.GEMINI.models.none { it.id.contains("2.5") })
         assertTrue(AiProvider.GROQ.models.none { it.id.contains("llama-3.3-70b") })
     }
+
+    @Test
+    fun splitToNaturalShortCues_breaksScreenshot22sBengaliParagraphIntoShortReelsLines() {
+        val longCue = SrtCue(
+            id = 3L,
+            index = 3,
+            startMs = 18_544L,
+            endMs = 40_306L,
+            text = "দুজনের ঘামে ব্যবসা দাঁড়ালেও, হঠাৎ কাঁচামালের দাম বেড়ে যাওয়ায় এক বড় সাপ্লায়ার শর্ত দিল: “পরের চালান নিতে হলে আগের বকেয়া ছয় লাখ টাকা আজই ক্যাশ দিতে হবে, নইলে রেট বাড়বে।” ব্যাংকে গিয়ে দেখা গেল ফিক্সড ডিপোজিট ভাঙতে গেলে পেনাল্টি পড়বে, আর হাতে আছে মাত্র চার লাখ।",
+        )
+
+        val split = SrtEngine.splitToNaturalShortCues(
+            cues = listOf(longCue),
+            maxWords = 6,
+            maxChars = 42,
+            maxDurationMs = 4_500L,
+            wrapAtChars = 24,
+        )
+
+        assertTrue("Expected many short cues, got ${split.size}", split.size >= 6)
+        assertEquals(18_544L, split.first().startMs)
+        assertEquals(40_306L, split.last().endMs)
+        for (i in 0 until split.size) {
+            val lines = split[i].text.split('\n')
+            assertTrue("Cue #${i + 1} has more than 2 lines: ${split[i].text}", lines.size <= 2)
+            assertTrue("Cue #${i + 1} duration too long: ${split[i].endMs - split[i].startMs}ms", (split[i].endMs - split[i].startMs) <= 5_500L)
+            if (i < split.lastIndex) {
+                assertTrue("Cues must be strictly non-overlapping", split[i].endMs <= split[i + 1].startMs)
+            }
+        }
+    }
 }

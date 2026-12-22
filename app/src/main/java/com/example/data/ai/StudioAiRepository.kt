@@ -762,23 +762,23 @@ class StudioAiRepository(
         val durationSec = chunk.durationMs / 1000.0
         val modeInstruction = when (mode) {
             AiTranscribeMode.BENGALI_TRANSCRIBE ->
-                "Transcribe the spoken audio faithfully into natural Bengali script (বাংলা). Keep exact meaning, proper punctuation (।, ? , !), and conversational phrasing."
+                "Transcribe the spoken audio faithfully into natural Bengali script (বাংলা). Keep exact meaning, proper punctuation (।, ? , !), and break strictly into SHORT, punchy 1-2 line subtitles (3-7 words, max ~40 characters per cue)."
             AiTranscribeMode.TRANSLATE_TO_BENGALI ->
-                "Listen to the spoken audio in any language and translate it accurately into smooth, natural Bengali subtitles (বাংলা) matching the speaker's timing."
+                "Listen to the spoken audio in any language and translate it accurately into smooth, natural Bengali subtitles (বাংলা) matching the speaker's timing. Keep EVERY cue short (1-2 lines, 3-7 words, max ~40 characters)."
             AiTranscribeMode.STORYTELLING_SUBTITLES ->
-                "Transcribe or translate the audio into expressive, poetic Bengali storytelling subtitles (বাংলা). Keep each line short (max 1-2 natural reading lines, roughly 5-12 words) with dramatic pause-aligned timestamps."
+                "Transcribe or translate the audio into expressive Bengali storytelling subtitles (বাংলা). Keep each cue very crisp (1-2 short reading lines, 3-6 words, max ~38 characters) aligned to natural pauses."
         }
 
         val promptText = buildString {
-            appendLine("You are an expert Bengali subtitle synchronization engineer.")
+            appendLine("You are an expert Bengali Reels/Shorts & YouTube subtitle synchronization engineer.")
             appendLine(modeInstruction)
             appendLine("This audio clip is ${String.format("%.1f", durationSec)} seconds (${chunk.durationMs} ms) long.")
-            appendLine("Rules:")
+            appendLine("Strict Rules:")
             appendLine("1. Output strictly valid JSON matching the schema.")
             appendLine("2. Timestamps MUST start from 0 ms relative to THIS clip beginning and never exceed ${chunk.durationMs} ms.")
             appendLine("3. Every cue must have non-overlapping, strictly increasing integer startMs and endMs (endMs > startMs + 300).")
             appendLine("4. Write all subtitle text strictly in Bengali Unicode script (বাংলা).")
-            appendLine("5. Keep each subtitle cue readable (roughly 2 to 6 seconds each).")
+            appendLine("5. NEVER combine multiple sentences or long paragraphs into one cue. Each cue MUST be short: 1.2 to 4.0 seconds long, 3 to 7 words max (under ~40 characters total, max 2 short lines).")
             appendLine("6. If the clip contains only silence or music with no speech, return an empty cues array [].")
         }
 
@@ -843,6 +843,7 @@ class StudioAiRepository(
             val prompt = """
                 You are a Bengali subtitle proofreader and timing specialist.
                 Polish the Bengali spelling, grammar, punctuation (use proper দাড়ি '।'), and line readability of these subtitle cues.
+                Keep each cue short (1-2 lines, ideally 3-7 words); NEVER merge short cues into long paragraphs.
                 Preserve the exact absolute startMs and endMs timestamps closely (only fix obvious overlaps or negative durations).
                 Total audio duration ms: $audioDurationMs.
                 Input cues JSON:
@@ -1185,7 +1186,15 @@ class StudioAiRepository(
                 )
             )
         }
-        return rawCues
+        // Safety cap: even if the AI ignores prompt instructions and returns a long paragraph,
+        // automatically split it into crisp 1-2 line Reels/Shorts captions with proportional sync.
+        return SrtEngine.splitToNaturalShortCues(
+            cues = rawCues,
+            maxWords = 6,
+            maxChars = 42,
+            maxDurationMs = 4_500L,
+            wrapAtChars = 24,
+        )
     }
 
     private fun normalizeMergedCues(cues: List<SrtCue>, maxDurationMs: Long): List<SrtCue> {

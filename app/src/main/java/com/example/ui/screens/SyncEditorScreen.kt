@@ -379,6 +379,40 @@ fun SyncEditorScreen(
                             report = syncReport,
                             onClick = { onShowSyncReport(true) },
                         )
+                        val hasOversizedCue = uiState.cues.any { cue ->
+                            cue.text.replace("\n", "").length > 48 || (cue.endMs - cue.startMs) > 6_000L
+                        }
+                        Surface(
+                            onClick = onApplyReelsFormat,
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (hasOversizedCue) SignalAmberDim else StudioSurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (hasOversizedCue) SignalAmber.copy(alpha = 0.7f) else StudioBorder,
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("quick_reels_split_button"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.ContentCut,
+                                    contentDescription = "বড় সাবটাইটেল ছোট লাইনে ভাগ করুন",
+                                    tint = if (hasOversizedCue) SignalAmber else WaveformTeal,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = if (hasOversizedCue) "ছোট লাইন করুন" else "রিলস ১–২ লাইন",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (hasOversizedCue) SignalAmber else MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                         OffsetButton("-500ms") { onShiftOffset(-500L) }
                         OffsetButton("-100ms") { onShiftOffset(-100L) }
                         OffsetButton("+100ms") { onShiftOffset(100L) }
@@ -713,7 +747,7 @@ fun SyncEditorScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = SignalAmber, contentColor = OnAmber),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("apply_reels_format_button"),
                     ) {
-                        Text("Reels / Shorts (২–৩ শব্দ)", style = MaterialTheme.typography.labelLarge)
+                        Text("Reels / Shorts (১–২ লাইন)", style = MaterialTheme.typography.labelLarge)
                     }
                     OutlinedButton(
                         onClick = onApplyYouTubeFormat,

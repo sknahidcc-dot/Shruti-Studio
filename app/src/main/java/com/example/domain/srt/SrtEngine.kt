@@ -553,7 +553,7 @@ object SrtEngine {
     }
 
     /**
-     * Formats subtitles for comfortable YouTube horizontal reading (up to 2 balanced lines per cue).
+     * Converts subtitles into comfortable YouTube horizontal reading (up to 2 balanced lines per cue).
      */
     fun convertToYouTubeFormat(cues: List<SrtCue>, maxCharsPerLine: Int = 40): List<SrtCue> {
         return renumber(
@@ -570,6 +570,204 @@ object SrtEngine {
                 }
             }
         )
+    }
+
+    /**
+     * Smartly splits long Bengali/English narration text into crisp, Reels/Shorts-friendly
+     * 1–2 line subtitle phrases at natural sentence, clause, and balanced word boundaries.
+     * Avoids lonely 1-word orphans and huge multi-sentence walls of text.
+     */
+    fun splitTextIntoShortCaptions(
+        text: String,
+        maxWords: Int = 6,
+        maxChars: Int = 42,
+        wrapAtChars: Int = 24,
+    ): List<String> {
+        val cleaned = text
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .trim()
+        if (cleaned.isEmpty()) return emptyList()
+
+        // 1. Split by sentence endings and explicit newlines
+        val sentences = cleaned
+            .split(Regex("""(?<=[।!?.…])\s+|\n+"""))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        val phrases = mutableListOf<String>()
+        for (sentence in sentences) {
+            if (fitsShortCue(sentence, maxWords, maxChars)) {
+                phrases.add(sentence)
+                continue
+            }
+            // 2. Split long sentence by natural clause boundaries (comma, semicolon, colon, dash)
+            val clauses = sentence
+                .split(Regex("""(?<=[,;:—–])\s+"""))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            for (clause in clauses) {
+                if (fitsShortCue(clause, maxWords, maxChars)) {
+                    phrases.add(clause)
+                } else {
+                    // 3. Split remaining long clause into balanced word groups
+                    phrases.addAll(splitWordsBalanced(clause, maxWords, maxChars))
+                }
+            }
+        }
+
+        // Optional: merge a tiny orphan fragment (1 word, <= 12 chars) into neighbor if it still fits nicely
+        val smoothed = mutableListOf<String>()
+        for (phrase in phrases) {
+            val words = phrase.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+            val canMergePrev = smoothed.isNotEmpty() &&
+                words.size == 1 &&
+                phrase.length <= 12 &&
+                !smoothed.last().endsWith("।") &&
+                !smoothed.last().endsWith("?") &&
+                !smoothed.last().endsWith("!") &&
+                fitsShortCue("${smoothed.last()} $phrase", maxWords + 1, maxChars + 8)
+            if (canMergePrev) {
+                smoothed[smoothed.lastIndex] = "${smoothed.last()} $phrase"
+            } else {
+                smoothed.add(phrase)
+            }
+        }
+
+        return smoothed.map { balanceIntoTwoLines(it, wrapAtChars) }
+    }
+
+    /**
+     * Converts any list of SRT cues (including huge 15–30s paragraph cues) into natural,
+     * Reels/Shorts-friendly 1–2 line cues while preserving exact start/end sync boundaries.
+     */
+    fun splitToNaturalShortCues(
+        cues: List<SrtCue>,
+        maxWords: Int = 6,
+        maxChars: Int = 42,
+        maxDurationMs: Long = 4_500L,
+        wrapAtChars: Int = 24,
+    ): List<SrtCue> {
+        if (cues.isEmpty()) return emptyList()
+        val out = mutableListOf<SrtCue>()
+        for (cue in cues.sortedBy { it.startMs }) {
+            val flat = cue.text.replace('\n', ' ').replace(Regex("""\s+"""), " ").trim()
+            if (flat.isEmpty()) continue
+            val wordCount = flat.split(' ').size
+            val durationMs = (cue.endMs - cue.startMs).coerceAtLeast(300L)
+
+            val alreadyShort = wordCount <= maxWords && flat.length <= maxChars && durationMs <= maxDurationMs
+            if (alreadyShort) {
+                out.add(cue.copy(text = balanceIntoTwoLines(flat, wrapAtChars)))
+                continue
+            }
+
+            // If text is short in words but overly long in duration (> maxDurationMs), cap words slightly tighter
+            val effectiveMaxWords = if (durationMs > maxDurationMs && wordCount > 4) {
+                minOf(maxWords, 4)
+            } else {
+                maxWords
+            }
+            val parts = splitTextIntoShortCaptions(
+                text = flat,
+                maxWords = effectiveMaxWords,
+                maxChars = maxChars,
+                wrapAtChars = wrapAtChars,
+            ).ifEmpty { listOf(flat) }
+
+            if (parts.size == 1) {
+                out.add(cue.copy(text = parts.first()))
+                continue
+            }
+
+            val totalWeight = parts.sumOf { max(1, it.replace("\n", "").length) }.toDouble()
+            val cueEndSafe = cue.endMs.coerceAtLeast(cue.startMs + parts.size * 250L)
+            val spanMs = cueEndSafe - cue.startMs
+            var cursor = cue.startMs
+            parts.forEachIndexed { idx, partText ->
+                val weight = max(1, partText.replace("\n", "").length)
+                val share = ((weight / totalWeight) * spanMs).toLong()
+                val remainingParts = parts.size - 1 - idx
+                val maxAllowedEnd = cueEndSafe - (remainingParts * 250L)
+                val end = if (idx == parts.lastIndex) {
+                    cueEndSafe
+                } else {
+                    (cursor + share).coerceIn(cursor + 250L, maxAllowedEnd.coerceAtLeast(cursor + 250L))
+                }
+                out.add(
+                    SrtCue(
+                        id = nextId(),
+                        index = out.size + 1,
+                        startMs = cursor,
+                        endMs = end,
+                        text = partText,
+                    )
+                )
+                cursor = end
+            }
+        }
+        return renumber(out)
+    }
+
+    private fun fitsShortCue(text: String, maxWords: Int, maxChars: Int): Boolean {
+        val words = text.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        return words.size <= maxWords && text.length <= maxChars
+    }
+
+    private fun splitWordsBalanced(text: String, maxWords: Int, maxChars: Int): List<String> {
+        val words = text.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return emptyList()
+        if (words.size <= maxWords && text.length <= maxChars) return listOf(words.joinToString(" "))
+
+        val chunks = mutableListOf<String>()
+        val buf = mutableListOf<String>()
+        var bufLen = 0
+        for (word in words) {
+            val nextLen = if (buf.isEmpty()) word.length else bufLen + 1 + word.length
+            if (buf.isNotEmpty() && (buf.size >= maxWords || nextLen > maxChars)) {
+                chunks.add(buf.joinToString(" "))
+                buf.clear()
+                bufLen = 0
+            }
+            buf.add(word)
+            bufLen = if (buf.size == 1) word.length else bufLen + 1 + word.length
+        }
+        if (buf.isNotEmpty()) {
+            chunks.add(buf.joinToString(" "))
+        }
+
+        // Rebalance the last two chunks if the final chunk is a lone 1-word orphan
+        if (chunks.size >= 2) {
+            val lastWords = chunks.last().split(' ')
+            val prevWords = chunks[chunks.size - 2].split(' ')
+            if (lastWords.size == 1 && prevWords.size >= 3) {
+                val combined = prevWords + lastWords
+                val splitAt = (combined.size + 1) / 2
+                chunks[chunks.size - 2] = combined.take(splitAt).joinToString(" ")
+                chunks[chunks.size - 1] = combined.drop(splitAt).joinToString(" ")
+            }
+        }
+        return chunks
+    }
+
+    private fun balanceIntoTwoLines(text: String, wrapAtChars: Int): String {
+        val flat = text.replace('\n', ' ').replace(Regex("""\s+"""), " ").trim()
+        if (flat.length <= wrapAtChars) return flat
+        val words = flat.split(' ').filter { it.isNotEmpty() }
+        if (words.size < 2) return flat
+
+        var bestIdx = words.size / 2
+        var bestDiff = Int.MAX_VALUE
+        for (i in 1 until words.size) {
+            val l1 = words.take(i).joinToString(" ").length
+            val l2 = words.drop(i).joinToString(" ").length
+            val diff = kotlin.math.abs(l1 - l2)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestIdx = i
+            }
+        }
+        return "${words.take(bestIdx).joinToString(" ")}\n${words.drop(bestIdx).joinToString(" ")}"
     }
 
     /**

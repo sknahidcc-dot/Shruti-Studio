@@ -186,23 +186,29 @@ object Mp3Converter {
             val segDurationMs = ((normalizedPcm.size / bytesPerMs).toLong()).coerceAtLeast(300L)
             combinedPcm.write(normalizedPcm, 0, normalizedPcm.size)
 
-            // Split multi-sentence chunk into readable subtitle lines proportioned strictly within its EXACT duration
-            val subLines = segment.text
-                .split(Regex("""(?<=[।!?.…])\s+|\n+"""))
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .ifEmpty { listOf(segment.text.trim()) }
+            // Decouple audio chunk size from subtitle size: split narration into crisp 1–2 line Reels/Shorts captions
+            // proportioned strictly within this chunk's EXACT PCM duration.
+            val subLines = SrtEngine.splitTextIntoShortCaptions(
+                text = segment.text,
+                maxWords = 6,
+                maxChars = 40,
+                wrapAtChars = 22,
+            ).ifEmpty { listOf(segment.text.trim()) }
 
-            val totalChars = subLines.sumOf { max(1, it.length) }.toDouble()
+            val totalChars = subLines.sumOf { max(1, it.replace("\n", "").length) }.toDouble()
             var segCursorMs = cursorMs
+            val segEndMs = cursorMs + segDurationMs
 
             subLines.forEachIndexed { subIdx, lineText ->
-                val share = (max(1, lineText.length) / totalChars) * segDurationMs
+                val weight = max(1, lineText.replace("\n", "").length)
+                val share = (weight / totalChars) * segDurationMs
                 val startMs = segCursorMs
+                val remaining = subLines.size - 1 - subIdx
+                val maxAllowedEnd = (segEndMs - remaining * 250L).coerceAtLeast(startMs + 250L)
                 val endMs = if (subIdx == subLines.lastIndex) {
-                    cursorMs + segDurationMs
+                    segEndMs
                 } else {
-                    (segCursorMs + share.toLong()).coerceIn(startMs + 300L, cursorMs + segDurationMs)
+                    (segCursorMs + share.toLong()).coerceIn(startMs + 250L, maxAllowedEnd)
                 }
                 segCursorMs = endMs
                 syncedCues.add(

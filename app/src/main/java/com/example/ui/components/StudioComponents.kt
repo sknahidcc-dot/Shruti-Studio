@@ -273,17 +273,34 @@ fun LiveCaptionStage(
             contentAlignment = Alignment.Center,
         ) {
             if (activeCue != null) {
+                val cueLength = activeCue.text.replace("\n", "").length
+                val captionStyle = when {
+                    cueLength <= 48 -> MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 19.sp,
+                        lineHeight = 26.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    cueLength <= 90 -> MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 16.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    else -> MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = activeCue.text,
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            lineHeight = 26.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
+                        style = captionStyle,
                         color = MaterialTheme.colorScheme.onBackground,
                         textAlign = TextAlign.Center,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         text = "#${activeCue.index}  •  ${SrtEngine.formatTimestamp(activeCue.startMs)} → ${SrtEngine.formatTimestamp(activeCue.endMs)}",
                         style = TimecodeTextStyle.copy(fontSize = 11.sp),
