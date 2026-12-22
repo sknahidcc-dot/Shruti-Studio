@@ -105,6 +105,123 @@ object SrtEngine {
             }
         )
 
+    /**
+     * Updates a single cue and optionally auto-cascades all following cues so timestamps
+     * remain cleanly ordered with at least [minGapMs] gap between consecutive lines.
+     * Example: if cue #1 ends at 7s (was 5s) and cue #2 was 5s–9s with minGapMs=1000L,
+     * cue #2 automatically shifts to 8s–12s and every following cue shifts to match.
+     */
+    fun updateCueWithCascade(
+        cues: List<SrtCue>,
+        updatedCue: SrtCue,
+        cascadeFollowing: Boolean,
+        minGapMs: Long = 1000L,
+    ): List<SrtCue> {
+        val sorted = cues.sortedBy { it.startMs }
+        val idx = sorted.indexOfFirst { it.id == updatedCue.id }
+        if (idx == -1) return renumber((sorted + updatedCue).sortedBy { it.startMs })
+
+        val safeGap = minGapMs.coerceAtLeast(0L)
+        val clampedUpdated = updatedCue.copy(
+            startMs = updatedCue.startMs.coerceAtLeast(0L),
+            endMs = max(updatedCue.startMs.coerceAtLeast(0L) + 200L, updatedCue.endMs),
+        )
+
+        if (!cascadeFollowing) {
+            return renumber(
+                sorted.map { if (it.id == updatedCue.id) clampedUpdated else it }
+                    .sortedBy { it.startMs }
+            )
+        }
+
+        val result = sorted.toMutableList()
+        val originalEndMs = sorted[idx].endMs
+        result[idx] = clampedUpdated
+
+        var runningDeltaMs = clampedUpdated.endMs - originalEndMs
+        for (j in (idx + 1) until result.size) {
+            val orig = sorted[j]
+            val dur = max(200L, orig.endMs - orig.startMs)
+            val prevEnd = result[j - 1].endMs
+            val minAllowedStart = prevEnd + safeGap
+
+            val desiredStart = (orig.startMs + runningDeltaMs).coerceAtLeast(0L)
+            val newStart = if (runningDeltaMs >= 0L) {
+                max(desiredStart, minAllowedStart)
+            } else {
+                // When shrinking an earlier line, pull later lines earlier but never overlap
+                max(desiredStart, minAllowedStart)
+            }
+            val newEnd = newStart + dur
+            result[j] = orig.copy(startMs = newStart, endMs = newEnd)
+            runningDeltaMs = newEnd - orig.endMs
+        }
+
+        return renumber(result)
+    }
+
+    enum class AudioTrimMode {
+        KEEP_SELECTION,
+        CUT_SELECTION,
+    }
+
+    /**
+     * Adjusts SRT subtitle timestamps after trimming/cropping the audio file so subtitles stay synced.
+     */
+    fun adjustCuesForAudioTrim(
+        cues: List<SrtCue>,
+        startMs: Long,
+        endMs: Long,
+        mode: AudioTrimMode,
+    ): List<SrtCue> {
+        if (cues.isEmpty() || endMs <= startMs) return cues
+        val cutSpan = endMs - startMs
+        val out = mutableListOf<SrtCue>()
+        for (cue in cues.sortedBy { it.startMs }) {
+            when (mode) {
+                AudioTrimMode.KEEP_SELECTION -> {
+                    if (cue.endMs <= startMs || cue.startMs >= endMs) continue
+                    val clippedStart = max(cue.startMs, startMs) - startMs
+                    val clippedEnd = min(cue.endMs, endMs) - startMs
+                    if (clippedEnd > clippedStart + 100L) {
+                        out.add(cue.copy(startMs = clippedStart, endMs = clippedEnd))
+                    }
+                }
+                AudioTrimMode.CUT_SELECTION -> {
+                    when {
+                        cue.endMs <= startMs -> out.add(cue)
+                        cue.startMs >= endMs -> {
+                            out.add(
+                                cue.copy(
+                                    startMs = (cue.startMs - cutSpan).coerceAtLeast(0L),
+                                    endMs = (cue.endMs - cutSpan).coerceAtLeast(200L),
+                                )
+                            )
+                        }
+                        cue.startMs < startMs && cue.endMs > endMs -> {
+                            val newEnd = (cue.endMs - cutSpan).coerceAtLeast(cue.startMs + 200L)
+                            out.add(cue.copy(endMs = newEnd))
+                        }
+                        cue.startMs < startMs -> {
+                            if (startMs - cue.startMs >= 150L) {
+                                out.add(cue.copy(endMs = startMs))
+                            }
+                        }
+                        cue.endMs > endMs -> {
+                            val newStart = startMs
+                            val newEnd = (cue.endMs - cutSpan).coerceAtLeast(newStart + 200L)
+                            if (newEnd > newStart + 150L) {
+                                out.add(cue.copy(startMs = newStart, endMs = newEnd))
+                            }
+                        }
+                        // Entirely inside cut window -> drop
+                    }
+                }
+            }
+        }
+        return renumber(out)
+    }
+
     fun splitCue(cue: SrtCue): Pair<SrtCue, SrtCue> {
         val midMs = cue.startMs + cue.durationMs / 2L
         val words = cue.text.trim().split(Regex("""\s+"""))

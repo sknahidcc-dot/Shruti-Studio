@@ -25,9 +25,8 @@ enum class AiProvider(
         isFreeTier = true,
         badgeBn = "ফ্রি",
         models = listOf(
-            ProviderModelOption("gemini-2.5-flash", "Gemini 2.5 Flash", "দ্রুত, ফ্রি ও বাংলা SRT/2D SVG-তে সেরা"),
-            ProviderModelOption("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", "সবচেয়ে হালকা ও বেশি ফ্রি কোটা"),
-            ProviderModelOption("gemini-2.5-pro", "Gemini 2.5 Pro", "জটিল গল্প ও গভীর HTML/SVG অ্যানিমেশন"),
+            ProviderModelOption("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "দ্রুত, ফ্রি ও বাংলা SRT/চ্যাটের জন্য সেরা"),
+            ProviderModelOption("gemini-3.5-flash", "Gemini 3.5 Flash", "আরও শক্তিশালী অডিও ও বাংলা ট্রান্সক্রিপশন"),
         ),
     ),
     GROQ(
@@ -39,9 +38,9 @@ enum class AiProvider(
         isFreeTier = true,
         badgeBn = "ফ্রি",
         models = listOf(
-            ProviderModelOption("llama-3.3-70b-versatile", "Llama 3.3 70B", "দ্রুত ও শক্তিশালী গল্প/কোড জেনারেশন"),
-            ProviderModelOption("qwen/qwen3-32b", "Qwen 3 32B", "HTML/CSS/SVG কোডিং-এ দারুণ"),
-            ProviderModelOption("openai/gpt-oss-120b", "GPT-OSS 120B", "বড় ও নিখুঁত 2D সিন কোড"),
+            ProviderModelOption("openai/gpt-oss-120b", "GPT-OSS 120B", "উচ্চমানের বাংলা গল্প ও স্ক্রিপ্ট"),
+            ProviderModelOption("openai/gpt-oss-20b", "GPT-OSS 20B", "অত্যন্ত দ্রুত ও হালকা (বেশি ফ্রি লিমিট)"),
+            ProviderModelOption("qwen/qwen3.8-27b", "Qwen 3.8 27B", "মাল্টিমোডাল ও রিজনিং-এর জন্য সেরা"),
         ),
     ),
     OPENROUTER(
@@ -53,9 +52,9 @@ enum class AiProvider(
         isFreeTier = true,
         badgeBn = "ফ্রি",
         models = listOf(
-            ProviderModelOption("qwen/qwen3-coder:free", "Qwen 3 Coder (Free)", "SVG ও 2D অ্যানিমেশন কোডিং-এ বিশেষজ্ঞ"),
-            ProviderModelOption("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B (Free)", "বাংলা গল্প ও স্ক্রিপ্টে দারুণ"),
-            ProviderModelOption("openrouter/free", "OpenRouter Auto Free", "যে ফ্রি মডেল খালি আছে অটো চালাবে"),
+            ProviderModelOption("openrouter/free", "OpenRouter Auto Free", "যে ফ্রি মডেল সচল আছে অটো চালাবে (সেরা)"),
+            ProviderModelOption("nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra (Free)", "বড় ও শক্তিশালী ফ্রি মডেল"),
+            ProviderModelOption("google/gemma-4-31b-it:free", "Gemma 4 31B (Free)", "বাংলা লেখা ও সংলাপে ভালো"),
         ),
     ),
     CLAUDE(
@@ -67,7 +66,7 @@ enum class AiProvider(
         isFreeTier = false,
         badgeBn = "পেইড API",
         models = listOf(
-            ProviderModelOption("claude-sonnet-4-20250514", "Claude Sonnet 4", "সেরা মানের HTML/CSS/SVG অ্যানিমেশন"),
+            ProviderModelOption("claude-sonnet-4-20250514", "Claude Sonnet 4", "উচ্চমানের লেখা ও স্ক্রিপ্ট বিশ্লেষণ"),
             ProviderModelOption("claude-3-5-haiku-20241022", "Claude 3.5 Haiku", "দ্রুত ও তুলনামূলক কম খরচ"),
         ),
     );
@@ -84,6 +83,35 @@ enum class AiProvider(
                 add(primary)
                 freeOrder.forEach { if (it != primary) add(it) }
                 if (CLAUDE !in this) add(CLAUDE)
+            }
+        }
+
+        /**
+         * Automatically migrates retired/deprecated model IDs saved in older app versions
+         * to active production equivalents so users never hit NOT_FOUND errors.
+         */
+        fun migrateLegacyModelId(provider: AiProvider, rawModelId: String?): String {
+            val cleaned = rawModelId?.trim().orEmpty()
+            if (cleaned.isEmpty()) return provider.defaultModelId
+            return when (provider) {
+                GEMINI -> when {
+                    cleaned.startsWith("gemini-2.5", ignoreCase = true) ||
+                        cleaned.startsWith("gemini-2.0", ignoreCase = true) ||
+                        cleaned.startsWith("gemini-1.5", ignoreCase = true) -> "gemini-3.5-flash-lite"
+                    else -> cleaned
+                }
+                GROQ -> when {
+                    cleaned.contains("llama-3.3-70b", ignoreCase = true) ||
+                        cleaned.contains("llama-3.1-8b", ignoreCase = true) ||
+                        cleaned.equals("qwen/qwen3-32b", ignoreCase = true) -> "openai/gpt-oss-120b"
+                    else -> cleaned
+                }
+                OPENROUTER -> when {
+                    cleaned.contains("qwen3-coder:free", ignoreCase = true) ||
+                        cleaned.contains("llama-3.3-70b-instruct:free", ignoreCase = true) -> "openrouter/free"
+                    else -> cleaned
+                }
+                CLAUDE -> cleaned
             }
         }
     }

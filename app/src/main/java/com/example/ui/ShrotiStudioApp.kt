@@ -17,13 +17,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Subtitles
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Subtitles
@@ -56,13 +52,12 @@ import com.example.data.ai.AiProvider
 import com.example.data.ai.ApiKeyStatus
 import com.example.domain.model.AppDestination
 import com.example.domain.model.SubtitleExportFormat
+import com.example.ui.screens.AudioTrimSheet
 import com.example.ui.screens.CreatorPackSheet
 import com.example.ui.screens.CueEditBottomSheet
-import com.example.ui.screens.ProjectsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudioChatSheet
 import com.example.ui.screens.SyncEditorScreen
-import com.example.ui.screens.VideoMakerScreen
 import com.example.ui.screens.VoiceStudioScreen
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SignalAmber
@@ -94,20 +89,6 @@ private val StudioNavTabs = listOf(
         testTag = "nav_voice_studio",
     ),
     NavTabItem(
-        destination = AppDestination.VIDEO_MAKER,
-        label = "ভিডিও",
-        selectedIcon = Icons.Rounded.Movie,
-        unselectedIcon = Icons.Outlined.Movie,
-        testTag = "nav_video_maker",
-    ),
-    NavTabItem(
-        destination = AppDestination.PROJECTS,
-        label = "প্রজেক্ট",
-        selectedIcon = Icons.Rounded.Folder,
-        unselectedIcon = Icons.Outlined.Folder,
-        testTag = "nav_projects",
-    ),
-    NavTabItem(
         destination = AppDestination.SETTINGS,
         label = "সেটিংস",
         selectedIcon = Icons.Rounded.Settings,
@@ -134,7 +115,6 @@ fun ShrotiStudioApp(
     val voicePosMs by viewModel.voicePreviewPlayer.positionMs.collectAsStateWithLifecycle()
     val voiceDurMs by viewModel.voicePreviewPlayer.durationMs.collectAsStateWithLifecycle()
 
-    val savedProjects by viewModel.savedProjects.collectAsStateWithLifecycle()
     val voiceClips by viewModel.voiceClips.collectAsStateWithLifecycle()
     val apiKeys by viewModel.apiKeys.collectAsStateWithLifecycle()
     val activeApiKeyId by viewModel.activeApiKeyId.collectAsStateWithLifecycle()
@@ -142,6 +122,10 @@ fun ShrotiStudioApp(
     val studioDefaults by viewModel.studioDefaults.collectAsStateWithLifecycle()
     val videoSkills by viewModel.videoSkills.collectAsStateWithLifecycle()
     val characterProfiles by viewModel.characterProfiles.collectAsStateWithLifecycle()
+    val backgroundLayers by viewModel.backgroundLayers.collectAsStateWithLifecycle()
+    val activeBgLayerId by viewModel.activeBgLayerId.collectAsStateWithLifecycle()
+    val cloudSettings by viewModel.cloudSettings.collectAsStateWithLifecycle()
+    val hasGitHubToken by viewModel.hasGitHubToken.collectAsStateWithLifecycle()
 
     val configuredProviders = remember(apiKeys) {
         apiKeys.filter { it.isEnabled && it.status != ApiKeyStatus.INVALID }
@@ -149,13 +133,13 @@ fun ShrotiStudioApp(
             .distinct()
     }
     val selectedTextProvider = AiProvider.fromId(studioDefaults.defaultTextProvider)
-    val selectedAnimProvider = AiProvider.fromId(studioDefaults.defaultAnimationProvider)
     val geminiKeys = remember(apiKeys) {
         apiKeys.filter { it.provider == AiProvider.GEMINI && it.isEnabled && it.status != ApiKeyStatus.INVALID }
     }
     val hasEnabledGeminiKey = geminiKeys.isNotEmpty()
+    val resolvedTextModel = AiProvider.migrateLegacyModelId(selectedTextProvider, studioDefaults.defaultTextModel)
     val activeTextModelLabel = if (selectedTextProvider in configuredProviders) {
-        "${selectedTextProvider.shortLabel} • ${studioDefaults.defaultTextModel}"
+        "${selectedTextProvider.shortLabel} • $resolvedTextModel"
     } else if (configuredProviders.isNotEmpty()) {
         "${configuredProviders.first().shortLabel} • ${configuredProviders.first().defaultModelId}"
     } else {
@@ -243,14 +227,6 @@ fun ShrotiStudioApp(
         pendingVoiceExportPath = null
     }
 
-    var pendingVideoExportPath by remember { mutableStateOf<String?>(null) }
-
-    val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20),
-    ) { uris ->
-        if (uris.isNotEmpty()) viewModel.setVideoImages(uris)
-    }
-
     // Zero-permission pickers for AI Creator Chat demo attachments
     val chatImagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -262,16 +238,6 @@ fun ShrotiStudioApp(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) viewModel.attachChatFile(uri)
-    }
-
-    val mp4Exporter = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("video/mp4"),
-    ) { uri ->
-        val path = pendingVideoExportPath
-        if (uri != null && path != null) {
-            viewModel.exportVideoToUri(path, uri)
-        }
-        pendingVideoExportPath = null
     }
 
     val wavExporter = rememberLauncherForActivityResult(
@@ -426,6 +392,13 @@ fun ShrotiStudioApp(
                                 onLoopCue = viewModel::toggleLoopCue,
                                 onUndo = viewModel::undo,
                                 onRedo = viewModel::redo,
+                                onOpenAudioTrim = viewModel::openAudioTrimSheet,
+                                onExportAudioMp3 = {
+                                    viewModel.prepareCurrentAudioMp3AndExport { path, suggestedName ->
+                                        pendingVoiceExportPath = path
+                                        mp3Exporter.launch(suggestedName)
+                                    }
+                                },
                                 modifier = contentModifier,
                             )
                         }
@@ -471,68 +444,11 @@ fun ShrotiStudioApp(
                             )
                         }
 
+                        AppDestination.VIDEO_MAKER,
                         AppDestination.PROJECTS -> {
-                            ProjectsScreen(
-                                projects = savedProjects,
-                                voiceClips = voiceClips,
-                                activeClipPath = uiState.activeClipPlaybackPath,
-                                isClipPlaying = isVoicePlaying,
-                                onNewProject = viewModel::startNewProject,
-                                onOpenProject = viewModel::openSavedProject,
-                                onDeleteProject = viewModel::deleteSavedProject,
-                                onPlayVoiceClip = viewModel::playVoiceClip,
-                                onExportVoiceClip = { clip ->
-                                    pendingVoiceExportPath = clip.filePath
-                                    if (clip.filePath.endsWith(".mp3", ignoreCase = true)) {
-                                        mp3Exporter.launch("${clip.title}.mp3")
-                                    } else {
-                                        wavExporter.launch("${clip.title}.wav")
-                                    }
-                                },
-                                onExportVoiceClipSrt = { clip ->
-                                    pendingClipForSrt = clip
-                                    clipSrtExporter.launch("${clip.title}.srt")
-                                },
-                                onOpenVoiceClipInEditor = { clip -> viewModel.openVoiceClipInSyncEditor(clip, true) },
-                                onDeleteVoiceClip = viewModel::deleteVoiceClip,
-                                modifier = contentModifier,
-                            )
-                        }
-
-                        AppDestination.VIDEO_MAKER -> {
-                            VideoMakerScreen(
-                                uiState = uiState,
-                                selectedAnimProvider = selectedAnimProvider,
-                                selectedAnimModelId = studioDefaults.defaultAnimationModel,
-                                configuredProviders = configuredProviders,
-                                onSelectRenderMode = viewModel::selectVideoRenderMode,
-                                onSelectAnimProvider = viewModel::selectAnimationProvider,
-                                onSelectAnimModel = viewModel::selectAnimationModel,
-                                onAnimationPromptChange = viewModel::updateAnimationPrompt,
-                                onAnimationHtmlChange = viewModel::updateAnimationHtml,
-                                onToggleAnimationCodeEditor = viewModel::toggleAnimationCodeEditor,
-                                onGenerate2dAnimation = viewModel::generate2dAnimation,
-                                onPickImages = {
-                                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                },
-                                onClearImages = viewModel::clearVideoImages,
-                                onSelectBgPreset = viewModel::selectVideoBgPreset,
-                                onSelectAspect = viewModel::selectVideoAspect,
-                                onSelectSubtitleStyle = viewModel::selectVideoSubtitleStyle,
-                                onToggleWaveform = viewModel::toggleVideoWaveform,
-                                onToggleKenBurns = viewModel::toggleVideoKenBurns,
-                                onUseLatestVoice = viewModel::useLatestVoiceForVideo,
-                                onPickAudio = { audioPicker.launch(arrayOf("audio/*")) },
-                                onRenderMp4 = viewModel::renderVideoMp4,
-                                onCancelRender = viewModel::cancelVideoRender,
-                                onDownloadMp4 = { path ->
-                                    pendingVideoExportPath = path
-                                    mp4Exporter.launch("${uiState.projectTitle.ifBlank { "shruti_video" }}.mp4")
-                                },
-                                onShareMp4 = viewModel::shareRenderedVideo,
-                                onOpenChat = { viewModel.setShowStudioChat(true) },
-                                modifier = contentModifier,
-                            )
+                            LaunchedEffect(Unit) {
+                                viewModel.selectTab(AppDestination.SYNC_EDITOR)
+                            }
                         }
 
                         AppDestination.SETTINGS -> {
@@ -544,6 +460,15 @@ fun ShrotiStudioApp(
                                 studioDefaults = studioDefaults,
                                 skills = videoSkills,
                                 characters = characterProfiles,
+                                backgroundLayers = backgroundLayers,
+                                activeBgLayerId = activeBgLayerId,
+                                cloudSettings = cloudSettings,
+                                hasGitHubToken = hasGitHubToken,
+                                onSaveCloudSettings = viewModel::updateCloudSettings,
+                                onSaveGitHubToken = viewModel::saveGitHubToken,
+                                onSelectBgLayer = viewModel::setActiveBackgroundLayer,
+                                onAddBgLayer = viewModel::addBackgroundLayer,
+                                onDeleteBgLayer = viewModel::deleteBackgroundLayer,
                                 onAddKey = viewModel::addApiKey,
                                 onSelectActiveKey = viewModel::selectActiveApiKey,
                                 onToggleKeyEnabled = viewModel::toggleApiKeyEnabled,
@@ -571,16 +496,49 @@ fun ShrotiStudioApp(
         }
     }
 
-    // Active Cue Edit Modal Sheet
+    // Active Cue Edit Modal Sheet with Auto-Cascade Timestamp Shift
     uiState.editingCue?.let { cue ->
+        val sortedCues = remember(uiState.cues) { uiState.cues.sortedBy { it.startMs } }
+        val cuePos = sortedCues.indexOfFirst { it.id == cue.id }
+        val followingCount = if (cuePos >= 0) (sortedCues.lastIndex - cuePos).coerceAtLeast(0) else 0
+        val nextCueStartMs = if (cuePos >= 0 && cuePos < sortedCues.lastIndex) sortedCues[cuePos + 1].startMs else null
         CueEditBottomSheet(
             cue = cue,
+            followingCount = followingCount,
+            nextCueStartMs = nextCueStartMs,
             currentPlaybackMs = positionMs,
             onDismiss = viewModel::dismissCueEditor,
             onSave = viewModel::saveEditedCue,
             onSplit = viewModel::splitCue,
             onMergeNext = viewModel::mergeCueWithNext,
             onDelete = viewModel::deleteCue,
+        )
+    }
+
+    // Audio Trim / Crop → MP3 Sheet
+    if (uiState.showAudioTrimSheet && uiState.audioTrack != null) {
+        val track = uiState.audioTrack!!
+        val trimDuration = if (durationMs > 0L) durationMs else track.durationMs
+        AudioTrimSheet(
+            audioTitle = track.displayName,
+            durationMs = trimDuration,
+            waveformPeaks = uiState.waveformPeaks,
+            hasSrtCues = uiState.cues.isNotEmpty(),
+            isPlayingPreview = isPlaying,
+            isProcessing = uiState.isTrimmingAudio,
+            statusText = uiState.trimStatusText,
+            onPreviewRange = viewModel::previewTrimRange,
+            onStopPreview = viewModel::stopTrimPreview,
+            onApplyTrim = { startMs, endMs, mode, updateSrt ->
+                viewModel.trimCurrentAudio(startMs, endMs, mode, updateSrt)
+            },
+            onSaveMp3Direct = { startMs, endMs, mode ->
+                viewModel.trimCurrentAudio(startMs, endMs, mode, updateSrt = false) { path, suggestedName ->
+                    pendingVoiceExportPath = path
+                    mp3Exporter.launch(suggestedName)
+                }
+            },
+            onDismiss = viewModel::dismissAudioTrimSheet,
         )
     }
 

@@ -263,4 +263,24 @@ class ApiKeyManager(context: Context) {
         }
         return null
     }
+
+    fun saveGitHubToken(rawToken: String) {
+        val cleaned = rawToken.trim()
+        if (cleaned.isEmpty()) {
+            prefs.edit().remove("github_pat_enc").apply()
+        } else {
+            prefs.edit().putString("github_pat_enc", encryptString(cleaned)).apply()
+        }
+    }
+
+    fun getGitHubToken(): String {
+        val blob = prefs.getString("github_pat_enc", null) ?: return ""
+        return try {
+            decryptString(blob).orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun hasGitHubToken(): Boolean = getGitHubToken().isNotBlank()
 }

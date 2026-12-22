@@ -30,8 +30,15 @@ class GeminiHttpException(
             statusCode == 401 ||
             (statusCode == 403 && rawMessage.contains("API key", ignoreCase = true))
 
+    val isModelNotFound: Boolean
+        get() = statusCode == 404 ||
+            rawMessage.contains("NOT_FOUND", ignoreCase = true) ||
+            rawMessage.contains("does not exist", ignoreCase = true) ||
+            rawMessage.contains("no longer available", ignoreCase = true) ||
+            rawMessage.contains("model_not_found", ignoreCase = true)
+
     val isRetryableOnNextKey: Boolean
-        get() = isQuotaOrRateLimit || isInvalidKey || statusCode in listOf(500, 502, 503, 504)
+        get() = isQuotaOrRateLimit || isInvalidKey || isModelNotFound || statusCode in listOf(500, 502, 503, 504)
 }
 
 data class RestAudioResult(

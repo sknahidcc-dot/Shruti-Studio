@@ -17,16 +17,30 @@ import com.example.data.ai.DirectGeminiRestClient
 import com.example.data.ai.MultiProviderAiClient
 import com.example.data.ai.StudioAiRepository
 import com.example.data.audio.AudioPlayerController
+import com.example.data.audio.AudioTrimmer
 import com.example.data.audio.FileStorageHelper
 import com.example.data.audio.VideoAudioExtractor
 import com.example.data.audio.WaveformExtractor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.provider.OpenableColumns
+import com.example.data.cloud.BackgroundLayerPreset
+import com.example.data.cloud.CloudJobStatus
+import com.example.data.cloud.CloudRenderClient
+import com.example.data.cloud.CloudRenderEngine
+import com.example.data.cloud.CloudRenderSettings
+import com.example.data.cloud.CloudResolutionOption
+import com.example.data.cloud.CloudSceneItem
+import com.example.data.cloud.CloudTemplateGenerator
+import com.example.data.cloud.RenderFpsOption
 import com.example.data.local.CharacterProfile
 import com.example.data.local.LocalStudioRepository
+import com.example.data.local.ManagedOutputFile
+import com.example.data.local.ProjectBackupManager
+import com.example.data.local.StudioBackupPayload
 import com.example.data.local.StudioDatabase
 import com.example.data.local.StudioDefaults
+import com.example.data.local.StudioFileManager
 import com.example.data.local.StudioPreferences
 import com.example.data.local.VideoSkillPreset
 import com.example.data.video.HtmlAnimationRenderer
@@ -93,6 +107,10 @@ data class StudioUiState(
     val editingCue: SrtCue? = null,
     val showSyncReportDialog: Boolean = false,
     val showAiTranscribeSheet: Boolean = false,
+    val showAudioTrimSheet: Boolean = false,
+    val isTrimmingAudio: Boolean = false,
+    val trimStatusText: String = "",
+    val isExportingAudioMp3: Boolean = false,
     // Voice Studio state
     val storyTitle: String = "",
     val storyScript: String = "",
@@ -113,8 +131,21 @@ data class StudioUiState(
     val showExportFormatSheet: Boolean = false,
     // API key testing
     val testingApiKeyId: String? = null,
-    // Free On-Device Video Maker state (both Gallery Images AND 2D HTML/CSS/SVG Animation!)
-    val videoRenderMode: VideoRenderMode = VideoRenderMode.ANIMATION_2D,
+    // Cloud-First 60 FPS Studio state (ZERO heavy local CPU/RAM rendering by default!)
+    val videoRenderMode: VideoRenderMode = VideoRenderMode.CLOUD_60FPS,
+    val cloudEngine: CloudRenderEngine = CloudRenderEngine.HTML_PLAYWRIGHT,
+    val cloudFps: RenderFpsOption = RenderFpsOption.FPS_60,
+    val cloudResolution: CloudResolutionOption = CloudResolutionOption.RES_1080P,
+    val cloudGeneratedCode: String = "",
+    val cloudCodeModelUsed: String = "",
+    val isGeneratingCloudCode: Boolean = false,
+    val cloudStatusText: String = "",
+    val cloudJobs: List<CloudJobStatus> = emptyList(),
+    val isCheckingCloudStatus: Boolean = false,
+    val cloudScenes: List<CloudSceneItem> = emptyList(),
+    val isGeneratingScenes: Boolean = false,
+    val showLightWebPreview: Boolean = false,
+    val managedFiles: List<ManagedOutputFile> = emptyList(),
     val videoImageUris: List<Uri> = emptyList(),
     val videoBgPreset: StudioBgPreset = StudioBgPreset.OBSIDIAN_GOLD,
     val videoAspect: VideoAspect = VideoAspect.REELS_9_16,
@@ -141,8 +172,9 @@ data class StudioUiState(
 )
 
 enum class VideoRenderMode(val labelBn: String) {
-    ANIMATION_2D("2D অ্যানিমেশন (HTML/SVG)"),
-    GALLERY_IMAGES("গ্যালারি ছবি মোড"),
+    CLOUD_60FPS("ক্লাউড 60 FPS (ফোনে ০ চাপ)"),
+    ANIMATION_2D("ঐচ্ছিক HTML/SVG"),
+    GALLERY_IMAGES("ঐচ্ছিক গ্যালারি ছবি"),
 }
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -180,13 +212,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val studioDefaults: StateFlow<StudioDefaults> = studioPreferences.defaults
     val videoSkills: StateFlow<List<VideoSkillPreset>> = studioPreferences.skills
     val characterProfiles: StateFlow<List<CharacterProfile>> = studioPreferences.characters
+    val backgroundLayers: StateFlow<List<BackgroundLayerPreset>> = studioPreferences.backgroundLayers
+    val activeBgLayerId: StateFlow<String?> = studioPreferences.activeBgLayerId
+    val cloudSettings: StateFlow<CloudRenderSettings> = studioPreferences.cloudSettings
+
+    private val _hasGitHubToken = MutableStateFlow(apiKeyManager.hasGitHubToken())
+    val hasGitHubToken: StateFlow<Boolean> = _hasGitHubToken.asStateFlow()
 
     init {
         val defVoiceId = studioPreferences.defaults.value.defaultVoiceId
         val matchedPersona = VoiceCatalog.personas.firstOrNull { it.id == defVoiceId }
-        if (matchedPersona != null) {
-            _uiState.update { it.copy(selectedVoice = matchedPersona) }
+        val savedCloud = studioPreferences.cloudSettings.value
+        _uiState.update {
+            it.copy(
+                selectedVoice = matchedPersona ?: it.selectedVoice,
+                cloudEngine = CloudRenderEngine.fromId(savedCloud.defaultCloudEngine),
+                cloudFps = if (savedCloud.defaultFps == 30) RenderFpsOption.FPS_30 else RenderFpsOption.FPS_60,
+                cloudResolution = if (savedCloud.defaultResolution == CloudResolutionOption.RES_720P.id) {
+                    CloudResolutionOption.RES_720P
+                } else {
+                    CloudResolutionOption.RES_1080P
+                },
+            )
         }
+        refreshManagedFiles()
     }
 
     val activeCueIndex: StateFlow<Int> = combine(
@@ -209,13 +258,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     fun selectTab(tab: AppDestination) {
-        if (tab != AppDestination.SYNC_EDITOR && syncPlayer.isPlaying.value) {
+        val safeTab = when (tab) {
+            AppDestination.SYNC_EDITOR,
+            AppDestination.VOICE_STUDIO,
+            AppDestination.SETTINGS -> tab
+            AppDestination.VIDEO_MAKER,
+            AppDestination.PROJECTS -> AppDestination.SYNC_EDITOR
+        }
+        if (safeTab != AppDestination.SYNC_EDITOR && syncPlayer.isPlaying.value) {
             syncPlayer.pause()
         }
-        if (tab != AppDestination.VOICE_STUDIO && voicePreviewPlayer.isPlaying.value) {
+        if (safeTab != AppDestination.VOICE_STUDIO && voicePreviewPlayer.isPlaying.value) {
             voicePreviewPlayer.pause()
         }
-        _uiState.update { it.copy(currentTab = tab) }
+        _uiState.update { it.copy(currentTab = safeTab) }
     }
 
     fun importAudio(uri: Uri) {
@@ -277,13 +333,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         srtFileName = "${suggestedTitle}.srt",
                         waveformPeaks = emptyList(),
                         loopingCueId = null,
-                        syncAiState = AiTaskState.Success("ভিডিও থেকে অডিও প্রস্তুত! এখন 'AI বাংলা SRT' চাপুন।"),
+                        syncAiState = AiTaskState.Success("ভিডিও থেকে অডিও প্রস্তুত! এখন 'AI বাংলা SRT', 'অডিও কাটুন' বা 'MP3 সেভ' ব্যবহার করুন।"),
                     )
                 }
                 val peaks = WaveformExtractor.extractPeaks(resolvedTrack.localPath, bucketCount = 128)
                 _uiState.update { it.copy(waveformPeaks = peaks, isExtractingWaveform = false) }
                 persistCurrentProject()
-                emitMessage("ভিডিও থেকে অডিও বের করা হয়েছে!")
+                emitMessage("ভিডিও থেকে অডিও আলাদা হয়েছে! MP3 সেভ করতে পারবেন।")
             } catch (e: Exception) {
                 Log.e(TAG, "Video extraction failed", e)
                 _uiState.update {
@@ -527,19 +583,183 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(editingCue = null) }
     }
 
-    fun saveEditedCue(updatedCue: SrtCue) {
+    fun saveEditedCue(
+        updatedCue: SrtCue,
+        cascadeFollowing: Boolean = true,
+        gapMs: Long = 1000L,
+    ) {
         if (updatedCue.endMs <= updatedCue.startMs) {
             emitMessage("শেষ সময় অবশ্যই শুরুর সময়ের চেয়ে বড় হতে হবে")
             return
         }
         pushUndoSnapshot()
-        val updatedList = SrtEngine.renumber(
-            _uiState.value.cues
-                .map { if (it.id == updatedCue.id) updatedCue else it }
-                .sortedBy { it.startMs }
+        val updatedList = SrtEngine.updateCueWithCascade(
+            cues = _uiState.value.cues,
+            updatedCue = updatedCue,
+            cascadeFollowing = cascadeFollowing,
+            minGapMs = gapMs,
         )
         _uiState.update { it.copy(cues = updatedList, editingCue = null) }
+        if (cascadeFollowing) {
+            emitMessage("টাইমস্ট্যাম্প ও পরের লাইনগুলো অটো আপডেট হয়েছে!")
+        }
         persistCurrentProject()
+    }
+
+    // --- Audio Trim / Crop & Video → MP3 Export ---
+
+    fun openAudioTrimSheet() {
+        val track = _uiState.value.audioTrack
+        if (track == null || !File(track.localPath).exists()) {
+            emitMessage("আগে একটি অডিও বা ভিডিও ফাইল ইমপোর্ট করুন।")
+            return
+        }
+        syncPlayer.pause()
+        syncPlayer.clearLoopRange()
+        _uiState.update {
+            it.copy(
+                showAudioTrimSheet = true,
+                loopingCueId = null,
+                trimStatusText = "",
+            )
+        }
+    }
+
+    fun dismissAudioTrimSheet() {
+        if (_uiState.value.isTrimmingAudio) return
+        syncPlayer.clearLoopRange()
+        syncPlayer.pause()
+        _uiState.update { it.copy(showAudioTrimSheet = false, trimStatusText = "") }
+    }
+
+    fun previewTrimRange(startMs: Long, endMs: Long) {
+        syncPlayer.setLoopRange(startMs, endMs)
+        syncPlayer.seekTo(startMs)
+        syncPlayer.play()
+    }
+
+    fun stopTrimPreview() {
+        syncPlayer.clearLoopRange()
+        syncPlayer.pause()
+    }
+
+    fun trimCurrentAudio(
+        startMs: Long,
+        endMs: Long,
+        mode: SrtEngine.AudioTrimMode,
+        updateSrt: Boolean,
+        onExportMp3PathReady: ((String, String) -> Unit)? = null,
+    ) {
+        val track = _uiState.value.audioTrack ?: return
+        syncPlayer.clearLoopRange()
+        syncPlayer.pause()
+        _uiState.update {
+            it.copy(isTrimmingAudio = true, trimStatusText = "অডিও প্রস্তুত করা হচ্ছে...")
+        }
+        viewModelScope.launch {
+            try {
+                val trimmedTrack = AudioTrimmer.trimToMp3(
+                    context = context,
+                    sourcePath = track.localPath,
+                    displayTitle = _uiState.value.projectTitle.ifBlank { track.displayName },
+                    startMs = startMs,
+                    endMs = endMs,
+                    mode = mode,
+                    onStatus = { status ->
+                        _uiState.update { it.copy(trimStatusText = status) }
+                    },
+                )
+
+                if (onExportMp3PathReady != null) {
+                    _uiState.update { it.copy(isTrimmingAudio = false, trimStatusText = "") }
+                    onExportMp3PathReady(trimmedTrack.localPath, trimmedTrack.displayName)
+                    emitMessage("কাটা MP3 ফাইল তৈরি! সেভ লোকেশন বেছে নিন।")
+                } else {
+                    val loadedDuration = syncPlayer.loadFile(trimmedTrack.localPath)
+                    val resolvedTrack = trimmedTrack.copy(
+                        durationMs = if (loadedDuration > 0L) loadedDuration else trimmedTrack.durationMs
+                    )
+                    val adjustedCues = if (updateSrt && _uiState.value.cues.isNotEmpty()) {
+                        pushUndoSnapshot()
+                        SrtEngine.adjustCuesForAudioTrim(_uiState.value.cues, startMs, endMs, mode)
+                    } else {
+                        _uiState.value.cues
+                    }
+                    _uiState.update {
+                        it.copy(
+                            audioTrack = resolvedTrack,
+                            cues = adjustedCues,
+                            totalOffsetMs = 0L,
+                            loopingCueId = null,
+                            showAudioTrimSheet = false,
+                            isTrimmingAudio = false,
+                            trimStatusText = "",
+                            isExtractingWaveform = true,
+                            waveformPeaks = emptyList(),
+                        )
+                    }
+                    val peaks = WaveformExtractor.extractPeaks(resolvedTrack.localPath, bucketCount = 128)
+                    _uiState.update { it.copy(waveformPeaks = peaks, isExtractingWaveform = false) }
+                    persistCurrentProject()
+                    emitMessage("অডিও কেটে MP3 হিসেবে লোড করা হয়েছে!")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Audio trim failed", e)
+                _uiState.update { it.copy(isTrimmingAudio = false, trimStatusText = "") }
+                emitMessage("অডিও কাটতে ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}")
+            }
+        }
+    }
+
+    fun prepareCurrentAudioMp3AndExport(onReady: (String, String) -> Unit) {
+        val track = _uiState.value.audioTrack
+        if (track == null || !File(track.localPath).exists()) {
+            emitMessage("সেভ করার জন্য আগে একটি অডিও বা ভিডিও লোড করুন।")
+            return
+        }
+        val baseTitle = _uiState.value.projectTitle.ifBlank {
+            track.displayName.substringBeforeLast('.')
+        }.ifBlank { "shruti_audio" }
+        val suggestedName = "${baseTitle}.mp3"
+
+        if (track.localPath.endsWith(".mp3", ignoreCase = true)) {
+            onReady(track.localPath, suggestedName)
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isExportingAudioMp3 = true,
+                syncAiState = AiTaskState.Loading("অডিওটি সরাসরি MP3-তে রূপান্তর হচ্ছে..."),
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val mp3File = AudioTrimmer.convertFileToMp3(
+                    context = context,
+                    sourcePath = track.localPath,
+                    displayTitle = baseTitle,
+                    onStatus = { status ->
+                        _uiState.update { it.copy(syncAiState = AiTaskState.Streaming(status)) }
+                    },
+                )
+                _uiState.update {
+                    it.copy(
+                        isExportingAudioMp3 = false,
+                        syncAiState = AiTaskState.Success("MP3 প্রস্তুত! ফাইল সেভ করুন।"),
+                    )
+                }
+                onReady(mp3File.absolutePath, suggestedName)
+            } catch (e: Exception) {
+                Log.e(TAG, "Convert to MP3 failed", e)
+                _uiState.update {
+                    it.copy(
+                        isExportingAudioMp3 = false,
+                        syncAiState = AiTaskState.Error(e.localizedMessage ?: "MP3 তৈরি করা যায়নি।"),
+                    )
+                }
+            }
+        }
     }
 
     fun splitCue(cue: SrtCue) {
@@ -1933,6 +2153,455 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         emitMessage("স্ক্রিপ্ট ভয়েস স্টুডিওতে পাঠানো হয়েছে—এখন MP3 + SRT তৈরি করুন!")
+    }
+
+    // --- Cloud-First 60 FPS Render Pipeline (ZERO phone CPU/RAM load) ---
+
+    fun selectCloudEngine(engine: CloudRenderEngine) {
+        _uiState.update { it.copy(cloudEngine = engine) }
+        studioPreferences.updateCloudSettings { it.copy(defaultCloudEngine = engine.id) }
+    }
+
+    fun selectCloudFps(fps: RenderFpsOption) {
+        _uiState.update { it.copy(cloudFps = fps) }
+        studioPreferences.updateCloudSettings { it.copy(defaultFps = fps.fps) }
+    }
+
+    fun selectCloudResolution(res: CloudResolutionOption) {
+        _uiState.update { it.copy(cloudResolution = res) }
+        studioPreferences.updateCloudSettings { it.copy(defaultResolution = res.id) }
+    }
+
+    fun toggleLightWebPreview() {
+        _uiState.update { it.copy(showLightWebPreview = !it.showLightWebPreview) }
+    }
+
+    fun updateCloudGeneratedCode(code: String) {
+        _uiState.update { it.copy(cloudGeneratedCode = code) }
+    }
+
+    fun updateCloudSettings(transform: (CloudRenderSettings) -> CloudRenderSettings) {
+        studioPreferences.updateCloudSettings(transform)
+        emitMessage("ক্লাউড রেন্ডার সেটিংস সেভ হয়েছে!")
+    }
+
+    fun saveGitHubToken(token: String) {
+        apiKeyManager.saveGitHubToken(token)
+        _hasGitHubToken.value = apiKeyManager.hasGitHubToken()
+        emitMessage(if (token.isBlank()) "GitHub Token মুছে ফেলা হয়েছে" else "GitHub Token এনক্রিপ্ট করে সেভ হয়েছে!")
+    }
+
+    fun setActiveBackgroundLayer(id: String?) {
+        studioPreferences.setActiveBackgroundLayer(id)
+        val name = backgroundLayers.value.firstOrNull { it.id == id }?.name
+        emitMessage(if (name != null) "ব্যাকগ্রাউন্ড লেয়ার: $name" else "ব্যাকগ্রাউন্ড লেয়ার বন্ধ")
+    }
+
+    fun addBackgroundLayer(name: String, primary: String, secondary: String, accent: String, description: String) {
+        if (name.isBlank()) {
+            emitMessage("লেয়ারের নাম লিখুন।")
+            return
+        }
+        val created = studioPreferences.addBackgroundLayer(name, primary, secondary, accent, description)
+        emitMessage("ব্যাকগ্রাউন্ড লেয়ার '${created.name}' সেভ হয়েছে!")
+    }
+
+    fun deleteBackgroundLayer(id: String) {
+        studioPreferences.deleteBackgroundLayer(id)
+        emitMessage("ব্যাকগ্রাউন্ড লেয়ার মুছে ফেলা হয়েছে")
+    }
+
+    fun generateCloudCode() {
+        val state = _uiState.value
+        val durationMs = (if (syncPlayer.durationMs.value > 0L) syncPlayer.durationMs.value else state.audioTrack?.durationMs ?: 15_000L)
+            .coerceAtLeast(3_000L)
+        val promptToUse = state.animationPrompt.trim().ifBlank {
+            state.cues.take(8).joinToString(" ") { it.text }.ifBlank { state.storyScript.take(600) }
+        }
+        val provider = AiProvider.fromId(studioDefaults.value.defaultAnimationProvider)
+        val modelId = studioDefaults.value.defaultAnimationModel.ifBlank { provider.defaultModelId }
+
+        _uiState.update {
+            it.copy(
+                isGeneratingCloudCode = true,
+                cloudStatusText = "${provider.shortLabel} ক্লাউডে ${state.cloudEngine.label} (${state.cloudFps.fps} FPS) কোড তৈরি হচ্ছে...",
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val (code, usedModel) = aiRepository.generateCloudEngineCode(
+                    engine = state.cloudEngine,
+                    scenePrompt = promptToUse,
+                    aspect = state.videoAspect,
+                    fps = state.cloudFps.fps,
+                    resolution = state.cloudResolution,
+                    durationMs = durationMs,
+                    cues = state.cues,
+                    activeSkill = studioPreferences.activeSkill(),
+                    activeCharacter = studioPreferences.activeCharacter(),
+                    backgroundLayer = studioPreferences.activeBackgroundLayer(),
+                    providerOverride = provider,
+                    modelOverride = modelId,
+                    onStatus = { status ->
+                        _uiState.update { it.copy(cloudStatusText = status) }
+                    },
+                )
+                val savedFile = withContext(Dispatchers.IO) {
+                    val safeName = state.projectTitle.replace(Regex("""[^\p{L}\p{N}_-]+"""), "_").take(20).ifBlank { "shruti" }
+                    StudioFileManager.saveCloudFile(context, "${safeName}_${state.cloudEngine.id}.${state.cloudEngine.fileExt}", code)
+                }
+                _uiState.update {
+                    it.copy(
+                        cloudGeneratedCode = code,
+                        cloudCodeModelUsed = usedModel,
+                        animationHtml = if (state.cloudEngine == CloudRenderEngine.HTML_PLAYWRIGHT) code else it.animationHtml,
+                        isGeneratingCloudCode = false,
+                        cloudStatusText = "কোড প্রস্তুত ও সেভ হয়েছে: ${savedFile.name} ($usedModel)",
+                        lastUsedModel = usedModel,
+                    )
+                }
+                refreshManagedFiles()
+                emitMessage("ক্লাউড ${state.cloudFps.fps} FPS কোড প্রস্তুত! (ফোনে কোনো চাপ পড়েনি)")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isGeneratingCloudCode = false,
+                        cloudStatusText = "ত্রুটি: ${e.localizedMessage ?: "কোড তৈরি করা যায়নি।"}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun generateCloudSceneBreakdown() {
+        val state = _uiState.value
+        val source = state.animationPrompt.trim().ifBlank { state.storyScript.trim() }
+        if (source.isBlank() && state.cues.isEmpty()) {
+            emitMessage("আগে গল্প, প্রম্পট বা SRT দিন।")
+            return
+        }
+        val durationMs = (if (syncPlayer.durationMs.value > 0L) syncPlayer.durationMs.value else state.audioTrack?.durationMs ?: 30_000L)
+            .coerceAtLeast(10_000L)
+        _uiState.update {
+            it.copy(
+                isGeneratingScenes = true,
+                cloudStatusText = "AI ক্লাউডে দৃশ্যভিত্তিক ব্রেকডাউন তৈরি হচ্ছে...",
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val (scenes, usedModel) = aiRepository.generateSceneBreakdown(
+                    scriptOrPrompt = source,
+                    cues = state.cues,
+                    durationMs = durationMs,
+                    activeCharacter = studioPreferences.activeCharacter(),
+                    backgroundLayer = studioPreferences.activeBackgroundLayer(),
+                    onStatus = { status ->
+                        _uiState.update { it.copy(cloudStatusText = status) }
+                    },
+                )
+                _uiState.update {
+                    it.copy(
+                        cloudScenes = scenes,
+                        isGeneratingScenes = false,
+                        cloudStatusText = "${scenes.size}টি দৃশ্য তৈরি হয়েছে ($usedModel)",
+                        lastUsedModel = usedModel,
+                    )
+                }
+                if (scenes.isNotEmpty()) emitMessage("${scenes.size}টি দৃশ্যের ভিজ্যুয়াল প্ল্যান তৈরি হয়েছে!")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isGeneratingScenes = false,
+                        cloudStatusText = "দৃশ্য ব্রেকডাউন ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildCurrentCloudPayload(): String {
+        val state = _uiState.value
+        val effectiveCode = state.cloudGeneratedCode.ifBlank { state.animationHtml }
+        val durationMs = (if (syncPlayer.durationMs.value > 0L) syncPlayer.durationMs.value else state.audioTrack?.durationMs ?: 15_000L)
+            .coerceAtLeast(3_000L)
+        return CloudTemplateGenerator.buildPayloadJson(
+            projectTitle = state.projectTitle,
+            aspect = state.videoAspect,
+            fps = state.cloudFps.fps,
+            resolution = state.cloudResolution,
+            engine = state.cloudEngine,
+            durationMs = durationMs,
+            scriptText = state.storyScript,
+            cues = state.cues,
+            animationCode = effectiveCode,
+            activeCharacter = studioPreferences.activeCharacter(),
+            backgroundLayer = studioPreferences.activeBackgroundLayer(),
+        )
+    }
+
+    fun dispatchToGitHubActions() {
+        val state = _uiState.value
+        val settings = studioPreferences.cloudSettings.value
+        val token = apiKeyManager.getGitHubToken()
+        val payload = buildCurrentCloudPayload()
+        _uiState.update { it.copy(cloudStatusText = "GitHub Actions ক্লাউডে ৬০ FPS জব পাঠানো হচ্ছে...") }
+        viewModelScope.launch {
+            val res = CloudRenderClient.triggerGitHubActionsWorkflow(
+                settings = settings,
+                githubToken = token,
+                projectTitle = state.projectTitle,
+                aspectRatioKey = state.videoAspect.ratioKey,
+                fps = state.cloudFps.fps,
+                resolutionId = state.cloudResolution.id,
+                payloadJson = payload,
+            )
+            res.onSuccess { msg ->
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+                refreshCloudJobs()
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "GitHub Actions পাঠানো যায়নি।"
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
+    fun dispatchToCustomWebhook() {
+        val settings = studioPreferences.cloudSettings.value
+        val payload = buildCurrentCloudPayload()
+        _uiState.update { it.copy(cloudStatusText = "Cloud Webhook-এ ৬০ FPS পে-লোড পাঠানো হচ্ছে...") }
+        viewModelScope.launch {
+            val res = CloudRenderClient.triggerCustomWebhook(settings.customWebhookUrl, payload)
+            res.onSuccess { msg ->
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Webhook ত্রুটি।"
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
+    fun refreshCloudJobs() {
+        val settings = studioPreferences.cloudSettings.value
+        val token = apiKeyManager.getGitHubToken()
+        _uiState.update { it.copy(isCheckingCloudStatus = true) }
+        viewModelScope.launch {
+            val res = CloudRenderClient.fetchLatestGitHubRuns(settings, token)
+            res.onSuccess { runs ->
+                _uiState.update {
+                    it.copy(
+                        cloudJobs = runs,
+                        isCheckingCloudStatus = false,
+                        cloudStatusText = if (runs.isEmpty()) "এখনো কোনো ক্লাউড রেন্ডার রান নেই।" else "সর্বশেষ: ${runs.first().statusLabelBn}",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isCheckingCloudStatus = false,
+                        cloudStatusText = err.localizedMessage ?: "স্ট্যাটাস আনা যায়নি।",
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveCloudBundleLocally() {
+        val state = _uiState.value
+        val durationMs = (if (syncPlayer.durationMs.value > 0L) syncPlayer.durationMs.value else state.audioTrack?.durationMs ?: 15_000L)
+            .coerceAtLeast(3_000L)
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val yaml = CloudTemplateGenerator.generateGitHubWorkflowYaml(
+                    engine = state.cloudEngine,
+                    aspect = state.videoAspect,
+                    fps = state.cloudFps.fps,
+                    resolution = state.cloudResolution,
+                )
+                val script = state.cloudGeneratedCode.ifBlank {
+                    CloudTemplateGenerator.generateEngineScript(
+                        engine = state.cloudEngine,
+                        projectTitle = state.projectTitle,
+                        aspect = state.videoAspect,
+                        fps = state.cloudFps.fps,
+                        resolution = state.cloudResolution,
+                        durationMs = durationMs,
+                        cues = state.cues,
+                        animationCode = state.animationHtml,
+                        backgroundLayer = studioPreferences.activeBackgroundLayer(),
+                    )
+                }
+                val payload = buildCurrentCloudPayload()
+                StudioFileManager.saveCloudFile(context, "render-video.yml", yaml)
+                StudioFileManager.saveCloudFile(context, "scene_${state.cloudEngine.id}.${state.cloudEngine.fileExt}", script)
+                StudioFileManager.saveCloudFile(context, "cloud_payload.json", payload)
+            }
+            refreshManagedFiles()
+            emitMessage("GitHub YAML, ৬০ FPS স্ক্রিপ্ট ও Payload JSON ফাইল ম্যানেজারে সেভ হয়েছে!")
+        }
+    }
+
+    fun copyCloudWorkflowYaml() {
+        val state = _uiState.value
+        val yaml = CloudTemplateGenerator.generateGitHubWorkflowYaml(
+            engine = state.cloudEngine,
+            aspect = state.videoAspect,
+            fps = state.cloudFps.fps,
+            resolution = state.cloudResolution,
+        )
+        copyToClipboard("GitHub Workflow YAML", yaml)
+    }
+
+    fun copyCloudScript() {
+        val state = _uiState.value
+        val durationMs = (if (syncPlayer.durationMs.value > 0L) syncPlayer.durationMs.value else state.audioTrack?.durationMs ?: 15_000L)
+            .coerceAtLeast(3_000L)
+        val script = state.cloudGeneratedCode.ifBlank {
+            CloudTemplateGenerator.generateEngineScript(
+                engine = state.cloudEngine,
+                projectTitle = state.projectTitle,
+                aspect = state.videoAspect,
+                fps = state.cloudFps.fps,
+                resolution = state.cloudResolution,
+                durationMs = durationMs,
+                cues = state.cues,
+                animationCode = state.animationHtml,
+                backgroundLayer = studioPreferences.activeBackgroundLayer(),
+            )
+        }
+        copyToClipboard("ক্লাউড রেন্ডার কোড", script)
+    }
+
+    // --- Offline JSON Export / Import Backup & Restore (No API Keys exported) ---
+
+    fun exportBackupJsonToUri(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val state = _uiState.value
+                val payload = StudioBackupPayload(
+                    projectTitle = state.projectTitle,
+                    storyScript = state.storyScript,
+                    cues = state.cues,
+                    animationHtml = state.animationHtml,
+                    savedProjects = savedProjects.value,
+                    skills = videoSkills.value,
+                    characters = characterProfiles.value,
+                    backgroundLayers = backgroundLayers.value,
+                    defaults = studioDefaults.value,
+                    cloudSettings = cloudSettings.value,
+                )
+                val json = ProjectBackupManager.encodeToJson(payload)
+                FileStorageHelper.writeTextToUri(context, uri, json)
+                withContext(Dispatchers.IO) {
+                    StudioFileManager.saveCloudFile(context, "shruti_backup_${System.currentTimeMillis()}.json", json)
+                }
+                refreshManagedFiles()
+                emitMessage("সম্পূর্ণ প্রজেক্ট JSON ব্যাকআপ সেভ হয়েছে! (API কী সুরক্ষিতভাবে বাদ রাখা হয়েছে)")
+            } catch (e: Exception) {
+                emitMessage("ব্যাকআপ সেভ করতে ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}")
+            }
+        }
+    }
+
+    fun importBackupJsonFromUri(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val (_, rawJson) = FileStorageHelper.readTextFromUri(context, uri)
+                val payload = ProjectBackupManager.decodeFromJson(rawJson)
+                studioPreferences.replaceAllPresetsFromBackup(
+                    newSkills = payload.skills,
+                    newCharacters = payload.characters,
+                    newBgLayers = payload.backgroundLayers,
+                )
+                payload.defaults?.let { d ->
+                    studioPreferences.updateDefaults { d }
+                }
+                payload.cloudSettings?.let { c ->
+                    studioPreferences.updateCloudSettings { c }
+                }
+                payload.savedProjects.forEach { proj ->
+                    localRepo.saveProject(proj)
+                }
+                _uiState.update {
+                    it.copy(
+                        projectTitle = payload.projectTitle.ifBlank { it.projectTitle },
+                        storyScript = payload.storyScript.ifBlank { it.storyScript },
+                        cues = if (payload.cues.isNotEmpty()) payload.cues else it.cues,
+                        animationHtml = payload.animationHtml.ifBlank { it.animationHtml },
+                    )
+                }
+                emitMessage("ব্যাকআপ সফলভাবে রিস্টোর হয়েছে! (${payload.savedProjects.size} প্রজেক্ট, ${payload.skills.size} স্কিল)")
+            } catch (e: Exception) {
+                emitMessage("ব্যাকআপ ইমপোর্ট ব্যর্থ: সঠিক Shruti JSON ফাইল দিন।")
+            }
+        }
+    }
+
+    // --- Output & Download File Manager ---
+
+    fun refreshManagedFiles() {
+        viewModelScope.launch {
+            val files = withContext(Dispatchers.IO) { StudioFileManager.listAllOutputFiles(context) }
+            _uiState.update { it.copy(managedFiles = files) }
+        }
+    }
+
+    fun deleteManagedFile(file: ManagedOutputFile) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { File(file.filePath).delete() }
+            }
+            refreshManagedFiles()
+            emitMessage("ফাইল মুছে ফেলা হয়েছে: ${file.fileName}")
+        }
+    }
+
+    fun exportManagedFileToUri(file: ManagedOutputFile, uri: Uri) {
+        viewModelScope.launch {
+            try {
+                FileStorageHelper.copyFileToUri(context, file.filePath, uri)
+                emitMessage("ফাইল সেভ হয়েছে: ${file.fileName}")
+            } catch (e: Exception) {
+                emitMessage("ফাইল সেভ করতে ব্যর্থ: ${e.localizedMessage ?: "ত্রুটি"}")
+            }
+        }
+    }
+
+    fun shareManagedFile(file: ManagedOutputFile) {
+        try {
+            val f = File(file.filePath)
+            if (!f.exists()) {
+                emitMessage("ফাইলটি পাওয়া যায়নি")
+                return
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+            val mime = when {
+                file.fileName.endsWith(".mp4", true) -> "video/mp4"
+                file.fileName.endsWith(".mp3", true) -> "audio/mpeg"
+                file.fileName.endsWith(".wav", true) -> "audio/wav"
+                file.fileName.endsWith(".json", true) -> "application/json"
+                else -> "text/plain"
+            }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(intent, file.fileName).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        } catch (_: Exception) {
+            emitMessage("ফাইল শেয়ার করা যায়নি")
+        }
     }
 
     private fun emitMessage(msg: String) {

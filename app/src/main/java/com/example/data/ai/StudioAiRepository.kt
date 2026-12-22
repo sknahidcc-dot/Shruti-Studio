@@ -58,7 +58,7 @@ private const val TTS_TIMEOUT_MS = 90_000L
 private const val POLISH_BATCH_SIZE = 25
 
 // Default Direct REST models (configurable in Settings -> Defaults)
-private const val DEFAULT_REST_TEXT_MODEL = "gemini-2.5-flash"
+private const val DEFAULT_REST_TEXT_MODEL = "gemini-3.5-flash-lite"
 private const val DEFAULT_REST_TTS_MODEL = "gemini-3.8-flash-tts"
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
@@ -82,8 +82,11 @@ class StudioAiRepository(
     fun currentTextProvider(): AiProvider =
         AiProvider.fromId(studioPreferences.defaults.value.defaultTextProvider)
 
-    fun currentTextModelId(): String =
-        studioPreferences.defaults.value.defaultTextModel.ifBlank { currentTextProvider().defaultModelId }
+    fun currentTextModelId(): String {
+        val provider = currentTextProvider()
+        val raw = studioPreferences.defaults.value.defaultTextModel.ifBlank { provider.defaultModelId }
+        return AiProvider.migrateLegacyModelId(provider, raw)
+    }
 
     fun currentTtsModelId(): String =
         studioPreferences.defaults.value.defaultTtsModel.ifBlank { DEFAULT_REST_TTS_MODEL }
@@ -91,11 +94,24 @@ class StudioAiRepository(
     fun currentAnimationProvider(): AiProvider =
         AiProvider.fromId(studioPreferences.defaults.value.defaultAnimationProvider)
 
-    fun currentAnimationModelId(): String =
-        studioPreferences.defaults.value.defaultAnimationModel.ifBlank { currentAnimationProvider().defaultModelId }
+    fun currentAnimationModelId(): String {
+        val provider = currentAnimationProvider()
+        val raw = studioPreferences.defaults.value.defaultAnimationModel.ifBlank { provider.defaultModelId }
+        return AiProvider.migrateLegacyModelId(provider, raw)
+    }
 
     fun currentLanguage(): String =
         studioPreferences.defaults.value.defaultLanguage.ifBlank { "বাংলা (Bengali)" }
+
+    private fun candidateModelsFor(provider: AiProvider, preferredModel: String): List<String> {
+        val migrated = AiProvider.migrateLegacyModelId(provider, preferredModel)
+        return buildList {
+            add(migrated)
+            provider.models.forEach { option ->
+                if (option.id != migrated) add(option.id)
+            }
+        }
+    }
 
     /**
      * Runs a text/code prompt on the chosen provider across all its enabled API keys.
@@ -124,48 +140,68 @@ class StudioAiRepository(
             val keys = apiKeyManager.getOrderedFailoverKeys(provider)
             if (keys.isEmpty()) continue
             attemptedAnyKey = true
-            val modelId = if (provider == preferredProvider && preferredModel.isNotBlank()) {
-                preferredModel
+            val modelCandidates = if (provider == preferredProvider && preferredModel.isNotBlank()) {
+                candidateModelsFor(provider, preferredModel)
             } else {
-                provider.defaultModelId
+                candidateModelsFor(provider, provider.defaultModelId)
             }
 
-            for ((idx, entry) in keys.withIndex()) {
-                currentCoroutineContext().ensureActive()
-                try {
-                    onStatus("${provider.shortLabel} ($modelId) চলছে — ${entry.label}...")
-                    val result = MultiProviderAiClient.generateText(
-                        provider = provider,
-                        apiKey = entry.apiKey,
-                        modelName = modelId,
-                        promptText = promptText,
-                        systemPrompt = systemPrompt,
-                        maxTokens = maxTokens,
-                    )
-                    apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.VERIFIED, promoteToActive = (provider == AiProvider.GEMINI))
-                    return result to "${provider.shortLabel} • $modelId"
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: GeminiHttpException) {
-                    lastError = e
-                    when {
-                        e.isQuotaOrRateLimit -> {
-                            apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.QUOTA_EXCEEDED)
-                            onStatus("${entry.label} (${provider.shortLabel}) কোটা শেষ—অন্য Key/মডেলে সুইচ হচ্ছে...")
+            var keyIndex = 0
+            keyLoop@ while (keyIndex < keys.size) {
+                val entry = keys[keyIndex]
+                var advanceToNextProvider = false
+
+                for (modelId in modelCandidates) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        onStatus("${provider.shortLabel} ($modelId) চলছে — ${entry.label}...")
+                        val result = MultiProviderAiClient.generateText(
+                            provider = provider,
+                            apiKey = entry.apiKey,
+                            modelName = modelId,
+                            promptText = promptText,
+                            systemPrompt = systemPrompt,
+                            maxTokens = maxTokens,
+                        )
+                        apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.VERIFIED, promoteToActive = (provider == AiProvider.GEMINI))
+                        return result to "${provider.shortLabel} • $modelId"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: GeminiHttpException) {
+                        lastError = e
+                        when {
+                            e.isModelNotFound -> {
+                                onStatus("${provider.shortLabel}-এর $modelId পাওয়া যায়নি—বিকল্প মডেলে চেষ্টা হচ্ছে...")
+                                continue
+                            }
+                            e.isQuotaOrRateLimit -> {
+                                apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.QUOTA_EXCEEDED)
+                                onStatus("${entry.label} (${provider.shortLabel}) কোটা শেষ—অন্য Key/মডেলে সুইচ হচ্ছে...")
+                                break
+                            }
+                            e.isInvalidKey -> {
+                                apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.INVALID)
+                                onStatus("${entry.label} (${provider.shortLabel}) Key কাজ করছে না—অন্যটিতে চেষ্টা হচ্ছে...")
+                                break
+                            }
+                            e.isRetryableOnNextKey -> {
+                                onStatus("${provider.shortLabel} ব্যস্ত—পরেরটিতে চেষ্টা হচ্ছে...")
+                                break
+                            }
+                            else -> {
+                                if (keyIndex == keys.lastIndex) advanceToNextProvider = true
+                                break
+                            }
                         }
-                        e.isInvalidKey -> {
-                            apiKeyManager.markKeyStatus(entry.id, ApiKeyStatus.INVALID)
-                            onStatus("${entry.label} (${provider.shortLabel}) Key কাজ করছে না—অন্যটিতে চেষ্টা হচ্ছে...")
-                        }
-                        e.isRetryableOnNextKey -> {
-                            onStatus("${provider.shortLabel} ব্যস্ত—পরেরটিতে চেষ্টা হচ্ছে...")
-                        }
-                        else -> if (idx == keys.lastIndex) break
+                    } catch (e: Exception) {
+                        lastError = e
+                        onStatus("${provider.shortLabel}-এ ত্রুটি—অন্য প্রোভাইডারে চেষ্টা হচ্ছে...")
+                        advanceToNextProvider = true
+                        break
                     }
-                } catch (e: Exception) {
-                    lastError = e
-                    onStatus("${provider.shortLabel}-এ ত্রুটি—অন্য প্রোভাইডারে চেষ্টা হচ্ছে...")
                 }
+                if (advanceToNextProvider) break@keyLoop
+                keyIndex++
             }
         }
 
@@ -251,6 +287,143 @@ class StudioAiRepository(
             throw IllegalStateException("AI সঠিক HTML/CSS/SVG কোড তৈরি করতে পারেনি। আবার চেষ্টা করুন বা অন্য মডেল বেছে নিন।")
         }
         return html to label
+    }
+
+    /**
+     * Generates 60 FPS cloud rendering code for the chosen engine (Playwright HTML/SVG/GSAP,
+     * Remotion, Motion Canvas, Manim, MoviePy/OpenCV/PyAV, or FFmpeg) directly in the AI's cloud
+     * with ZERO heavy load on the user's phone.
+     */
+    suspend fun generateCloudEngineCode(
+        engine: com.example.data.cloud.CloudRenderEngine,
+        scenePrompt: String,
+        aspect: VideoAspect,
+        fps: Int,
+        resolution: com.example.data.cloud.CloudResolutionOption,
+        durationMs: Long,
+        cues: List<SrtCue>,
+        activeSkill: VideoSkillPreset? = null,
+        activeCharacter: CharacterProfile? = null,
+        backgroundLayer: com.example.data.cloud.BackgroundLayerPreset? = null,
+        providerOverride: AiProvider? = null,
+        modelOverride: String? = null,
+        onStatus: (String) -> Unit,
+    ): Pair<String, String> {
+        val provider = providerOverride ?: currentAnimationProvider()
+        val model = modelOverride?.takeIf { it.isNotBlank() } ?: currentAnimationModelId()
+        val target = com.example.data.cloud.CloudRenderTarget.resolve(
+            aspect = aspect,
+            resolution = resolution,
+            fpsOption = if (fps == 30) com.example.data.cloud.RenderFpsOption.FPS_30 else com.example.data.cloud.RenderFpsOption.FPS_60,
+        )
+        val durationSec = durationMs.coerceAtLeast(3000L) / 1000.0
+        val srtTimeline = if (cues.isNotEmpty()) {
+            cues.take(40).joinToString("\n") {
+                "${it.startMs}ms–${it.endMs}ms: ${it.text.replace('\n', ' ')}"
+            }
+        } else "No SRT cues; animate continuously."
+
+        val engineSpec = when (engine) {
+            com.example.data.cloud.CloudRenderEngine.HTML_PLAYWRIGHT ->
+                "Output ONE complete self-contained HTML5 document using inline Canvas/SVG/CSS/JS (optional GSAP/Lottie style easing) at ${target.width}x${target.height} designed for ${target.fps} FPS Playwright Chromium screenshot capture. Define window.seekToTime(timeMs, totalMs) deterministically. Keep bottom 16% calm for Bengali subtitles."
+            com.example.data.cloud.CloudRenderEngine.REMOTION ->
+                "Output ONE complete Remotion React/TypeScript component (export const ShrutiScene: React.FC) configured for ${target.width}x${target.height} at ${target.fps} FPS using interpolate/spring and Noto Sans Bengali font."
+            com.example.data.cloud.CloudRenderEngine.MOTION_CANVAS ->
+                "Output ONE complete Motion Canvas / Revideo TypeScript scene (export default makeScene2D) for ${target.width}x${target.height} at ${target.fps} FPS."
+            com.example.data.cloud.CloudRenderEngine.MANIM ->
+                "Output ONE complete Python Manim scene class (class ShrutiScene(Scene)) tailored for ${target.width}x${target.height} at ${target.fps} FPS with Noto Sans Bengali font."
+            com.example.data.cloud.CloudRenderEngine.MOVIEPY_OPENCV ->
+                "Output ONE complete Python script (MoviePy / OpenCV / Cairo / Skia / PyAV compatible) rendering a ${target.width}x${target.height} ${target.fps} FPS MP4 animation."
+            com.example.data.cloud.CloudRenderEngine.FFMPEG_PIPELINE ->
+                "Output ONE complete bash FFmpeg script rendering ${target.width}x${target.height} at ${target.fps} FPS H.264/AAC MP4 with Noto Sans Bengali SRT burn-in."
+        }
+
+        val systemPrompt = """
+            You are a senior 2D cloud animation engineer. Output ONLY the clean source code without conversational commentary.
+            $engineSpec
+            Target duration: ${String.format("%.1f", durationSec)}s (${durationMs} ms).
+            Background palette: ${backgroundLayer?.let { "${it.name} (${it.hexPrimary}, ${it.hexSecondary}, accent ${it.hexAccent}) — ${it.description}" } ?: "#000000 primary, #A855F7 purple & #FF8A2B orange accents"}.
+            Character consistency sheet: ${activeCharacter?.let { "${it.name}: ${it.description}" } ?: "Not specified"}.
+        """.trimIndent()
+
+        val userPrompt = buildString {
+            appendLine("Scene / story prompt:")
+            appendLine(scenePrompt.ifBlank { "একটি সিনেমেটিক বাংলা গল্পের ৬০ FPS ২ডি অ্যানিমেশন তৈরি করো।" })
+            if (activeSkill != null) {
+                appendLine("\nSkill preset (${activeSkill.name}): ${activeSkill.instructions}")
+            }
+            appendLine("\nSRT Timeline:")
+            appendLine(srtTimeline)
+        }
+
+        val (raw, label) = runTextAcrossProviders(
+            preferredProvider = provider,
+            preferredModel = model,
+            promptText = userPrompt,
+            systemPrompt = systemPrompt,
+            maxTokens = 8192,
+            onStatus = onStatus,
+        )
+        val cleaned = if (engine == com.example.data.cloud.CloudRenderEngine.HTML_PLAYWRIGHT) {
+            MultiProviderAiClient.extractHtmlDocument(raw)
+        } else {
+            val fenced = Regex("""```[a-zA-Z0-9_-]*\s*([\s\S]*?)```""").find(raw)?.groupValues?.getOrNull(1)?.trim()
+            fenced ?: raw.trim()
+        }
+        return cleaned to label
+    }
+
+    /**
+     * Generates a scene-by-scene visual breakdown JSON array in the AI's cloud.
+     */
+    suspend fun generateSceneBreakdown(
+        scriptOrPrompt: String,
+        cues: List<SrtCue>,
+        durationMs: Long,
+        activeCharacter: CharacterProfile? = null,
+        backgroundLayer: com.example.data.cloud.BackgroundLayerPreset? = null,
+        onStatus: (String) -> Unit,
+    ): Pair<List<com.example.data.cloud.CloudSceneItem>, String> {
+        val totalMs = durationMs.coerceAtLeast(10_000L)
+        val sourceText = scriptOrPrompt.trim().ifBlank {
+            cues.joinToString("\n") { "${it.startMs}–${it.endMs}ms: ${it.text}" }
+        }
+        val systemPrompt = """
+            Break the story into 4 to 8 crisp 2D animation scenes covering 0 to ${totalMs} ms.
+            Return ONLY valid JSON array with objects having keys:
+            "index" (int starting at 1), "startMs" (long), "endMs" (long), "narration" (short Bengali summary), "visualPrompt" (rich English 2D vector animation visual prompt).
+            Maintain character consistency: ${activeCharacter?.let { "${it.name} — ${it.description}" } ?: "consistent main character"}.
+            Background palette: ${backgroundLayer?.let { "${it.name} (${it.hexPrimary}, ${it.hexSecondary}, ${it.hexAccent})" } ?: "#000000, #A855F7, #FF8A2B"}.
+        """.trimIndent()
+
+        val (raw, label) = runTextAcrossProviders(
+            preferredProvider = currentAnimationProvider(),
+            preferredModel = currentAnimationModelId(),
+            promptText = sourceText.take(4000),
+            systemPrompt = systemPrompt,
+            maxTokens = 2048,
+            onStatus = onStatus,
+        )
+        val jsonText = raw.substringAfter('[').substringBeforeLast(']', missingDelimiterValue = "")
+        val parsed = mutableListOf<com.example.data.cloud.CloudSceneItem>()
+        if (jsonText.isNotBlank()) {
+            try {
+                val arr = JSONArray("[$jsonText]")
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    parsed.add(
+                        com.example.data.cloud.CloudSceneItem(
+                            index = obj.optInt("index", i + 1),
+                            startMs = obj.optLong("startMs", (totalMs * i) / arr.length().coerceAtLeast(1)),
+                            endMs = obj.optLong("endMs", (totalMs * (i + 1)) / arr.length().coerceAtLeast(1)),
+                            narration = obj.optString("narration", ""),
+                            visualPrompt = obj.optString("visualPrompt", ""),
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+        return parsed to label
     }
 
     // --- Firebase AI Logic schemas (fallback gateway when no user API key is configured) ---
@@ -454,6 +627,30 @@ class StudioAiRepository(
         throw lastError ?: IllegalStateException("সবগুলো API Key-এর কোটা শেষ হয়ে গেছে। সেটিংস থেকে নতুন Key যোগ করুন।")
     }
 
+    private suspend fun <T> runGeminiWithModelFallback(
+        preferredModel: String,
+        onStatus: (String) -> Unit,
+        call: suspend (modelName: String) -> T,
+    ): T {
+        val candidates = candidateModelsFor(AiProvider.GEMINI, preferredModel)
+        var lastError: Exception? = null
+        for ((idx, modelName) in candidates.withIndex()) {
+            try {
+                return call(modelName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiHttpException) {
+                lastError = e
+                if (e.isModelNotFound && idx < candidates.lastIndex) {
+                    onStatus("$modelName পাওয়া যায়নি—${candidates[idx + 1]}-এ চেষ্টা হচ্ছে...")
+                    continue
+                }
+                throw e
+            }
+        }
+        throw lastError ?: IllegalStateException("কোনো সক্রিয় Gemini মডেল পাওয়া যায়নি।")
+    }
+
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
@@ -585,18 +782,20 @@ class StudioAiRepository(
             appendLine("6. If the clip contains only silence or music with no speech, return an empty cues array [].")
         }
 
-        val activeTextModel = currentTextModelId()
+        val activeTextModel = AiProvider.migrateLegacyModelId(AiProvider.GEMINI, currentTextModelId())
         val jsonText = runWithKeyPoolOrFirebase(
             onStatus = onProgress,
             restCall = { apiKey ->
-                DirectGeminiRestClient.generateJsonWithAudio(
-                    apiKey = apiKey,
-                    modelName = activeTextModel,
-                    audioBytes = chunk.bytes,
-                    audioMimeType = chunk.mimeType,
-                    promptText = promptText,
-                    responseSchema = restSrtSchema,
-                )
+                runGeminiWithModelFallback(activeTextModel, onProgress) { model ->
+                    DirectGeminiRestClient.generateJsonWithAudio(
+                        apiKey = apiKey,
+                        modelName = model,
+                        audioBytes = chunk.bytes,
+                        audioMimeType = chunk.mimeType,
+                        promptText = promptText,
+                        responseSchema = restSrtSchema,
+                    )
+                }
             },
             firebaseCall = {
                 val prompt = content {
@@ -653,12 +852,14 @@ class StudioAiRepository(
             val jsonText = runWithKeyPoolOrFirebase(
                 onStatus = onProgress,
                 restCall = { apiKey ->
-                    DirectGeminiRestClient.generateJsonText(
-                        apiKey = apiKey,
-                        modelName = currentTextModelId(),
-                        promptText = prompt,
-                        responseSchema = restSrtSchema,
-                    )
+                    runGeminiWithModelFallback(currentTextModelId(), onProgress) { model ->
+                        DirectGeminiRestClient.generateJsonText(
+                            apiKey = apiKey,
+                            modelName = model,
+                            promptText = prompt,
+                            responseSchema = restSrtSchema,
+                        )
+                    }
                 },
                 firebaseCall = {
                     runWithFallback(primarySrtModel, fallbackSrtModel) { model ->
@@ -698,11 +899,13 @@ class StudioAiRepository(
         val result = runWithKeyPoolOrFirebase(
             onStatus = { onChunk(it) },
             restCall = { apiKey ->
-                DirectGeminiRestClient.generatePlainText(
-                    apiKey = apiKey,
-                    modelName = currentTextModelId(),
-                    promptText = prompt,
-                ).trim()
+                runGeminiWithModelFallback(currentTextModelId(), onChunk) { model ->
+                    DirectGeminiRestClient.generatePlainText(
+                        apiKey = apiKey,
+                        modelName = model,
+                        promptText = prompt,
+                    ).trim()
+                }
             },
             firebaseCall = {
                 runWithFallback(primaryTextModel, fallbackTextModel) { model ->
@@ -907,12 +1110,14 @@ class StudioAiRepository(
         val jsonText = runWithKeyPoolOrFirebase(
             onStatus = onProgress,
             restCall = { apiKey ->
-                DirectGeminiRestClient.generateJsonText(
-                    apiKey = apiKey,
-                    modelName = currentTextModelId(),
-                    promptText = prompt,
-                    responseSchema = restContentPackSchema,
-                )
+                runGeminiWithModelFallback(currentTextModelId(), onProgress) { model ->
+                    DirectGeminiRestClient.generateJsonText(
+                        apiKey = apiKey,
+                        modelName = model,
+                        promptText = prompt,
+                        responseSchema = restContentPackSchema,
+                    )
+                }
             },
             firebaseCall = {
                 runWithFallback(contentPackModel, fallbackContentPackModel) { model ->
@@ -1075,24 +1280,29 @@ class StudioAiRepository(
             return textReply to effectiveLabel
         }
 
-        val geminiModel = if (selectedProvider == AiProvider.GEMINI) modelUsed else AiProvider.GEMINI.defaultModelId
+        val geminiModel = AiProvider.migrateLegacyModelId(
+            AiProvider.GEMINI,
+            if (selectedProvider == AiProvider.GEMINI) modelUsed else AiProvider.GEMINI.defaultModelId
+        )
         val reply = runWithKeyPoolOrFirebase(
             onStatus = onStatus,
             restCall = { apiKey ->
-                onStatus("মডেল চলছে: Gemini • $geminiModel")
-                if (binaryParts.isNotEmpty()) {
-                    DirectGeminiRestClient.generateMultimodalText(
-                        apiKey = apiKey,
-                        modelName = geminiModel,
-                        promptText = fullPrompt,
-                        binaryParts = binaryParts,
-                    ).trim()
-                } else {
-                    DirectGeminiRestClient.generatePlainText(
-                        apiKey = apiKey,
-                        modelName = geminiModel,
-                        promptText = fullPrompt,
-                    ).trim()
+                runGeminiWithModelFallback(geminiModel, onStatus) { model ->
+                    onStatus("মডেল চলছে: Gemini • $model")
+                    if (binaryParts.isNotEmpty()) {
+                        DirectGeminiRestClient.generateMultimodalText(
+                            apiKey = apiKey,
+                            modelName = model,
+                            promptText = fullPrompt,
+                            binaryParts = binaryParts,
+                        ).trim()
+                    } else {
+                        DirectGeminiRestClient.generatePlainText(
+                            apiKey = apiKey,
+                            modelName = model,
+                            promptText = fullPrompt,
+                        ).trim()
+                    }
                 }
             },
             firebaseCall = {

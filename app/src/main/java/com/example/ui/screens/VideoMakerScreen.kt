@@ -95,9 +95,27 @@ fun VideoMakerScreen(
     selectedAnimProvider: AiProvider,
     selectedAnimModelId: String,
     configuredProviders: List<AiProvider>,
+    backgroundLayers: List<com.example.data.cloud.BackgroundLayerPreset>,
+    activeBgLayerId: String?,
+    cloudSettings: com.example.data.cloud.CloudRenderSettings,
+    hasGitHubToken: Boolean,
     onSelectRenderMode: (VideoRenderMode) -> Unit,
     onSelectAnimProvider: (AiProvider) -> Unit,
     onSelectAnimModel: (String) -> Unit,
+    onSelectCloudEngine: (com.example.data.cloud.CloudRenderEngine) -> Unit,
+    onSelectCloudFps: (com.example.data.cloud.RenderFpsOption) -> Unit,
+    onSelectCloudResolution: (com.example.data.cloud.CloudResolutionOption) -> Unit,
+    onSelectBgLayer: (String?) -> Unit,
+    onGenerateCloudCode: () -> Unit,
+    onGenerateCloudScenes: () -> Unit,
+    onDispatchGitHub: () -> Unit,
+    onDispatchWebhook: () -> Unit,
+    onRefreshCloudRuns: () -> Unit,
+    onSaveCloudBundle: () -> Unit,
+    onCopyCloudYaml: () -> Unit,
+    onCopyCloudScript: () -> Unit,
+    onToggleLightPreview: () -> Unit,
+    onGoToSettings: () -> Unit,
     onAnimationPromptChange: (String) -> Unit,
     onAnimationHtmlChange: (String) -> Unit,
     onToggleAnimationCodeEditor: () -> Unit,
@@ -123,6 +141,7 @@ fun VideoMakerScreen(
     val activeDurationMs = uiState.audioTrack?.durationMs ?: 0L
     val hasVoiceClip = uiState.latestGeneratedClip != null
     val renderedExists = uiState.renderedVideoPath?.let { File(it).exists() } == true
+    val isCloudMode = uiState.videoRenderMode == VideoRenderMode.CLOUD_60FPS
     val is2dMode = uiState.videoRenderMode == VideoRenderMode.ANIMATION_2D
 
     LazyColumn(
@@ -145,7 +164,7 @@ fun VideoMakerScreen(
                         .fillMaxWidth()
                         .background(
                             Brush.horizontalGradient(
-                                listOf(Color(0xFF141B29), Color(0xFF1A1811))
+                                listOf(Color(0xFF140924), Color(0xFF211104))
                             )
                         )
                         .padding(18.dp),
@@ -162,7 +181,7 @@ fun VideoMakerScreen(
                         ) {
                             Icon(Icons.Rounded.Movie, null, tint = SignalAmber, modifier = Modifier.size(24.dp))
                             Text(
-                                text = "ফ্রি MP4 ভিডিও মেকার",
+                                text = "60 FPS 2D ভিডিও স্টুডিও",
                                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
@@ -172,7 +191,7 @@ fun VideoMakerScreen(
                             color = EmeraldSync.copy(alpha = 0.16f),
                         ) {
                             Text(
-                                text = "100% FREE",
+                                text = "CLOUD 60 FPS",
                                 style = TimecodeTextStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
                                 color = EmeraldSync,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -180,7 +199,7 @@ fun VideoMakerScreen(
                         }
                     }
                     Text(
-                        text = "কোনো টাকা বা সার্ভার ছাড়াই সরাসরি আপনার ফোনেই ছবি + MP3 ভয়েস + বাংলা সাবটাইটেল (যুক্তাক্ষরসহ) ও মোশন জুড়ে MP4 ভিডিও তৈরি করুন।",
+                        text = "দুর্বল ফোনে কোনো চাপ নয়—ডিফল্টভাবে সব কোড, সিন ও ৬০ FPS MP4 রেন্ডার হবে ক্লাউডে (GitHub Actions / Webhook)। চাইলে নিচে ঐচ্ছিক লো-লোড লোকাল মোডও রাখা হয়েছে।",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -306,7 +325,7 @@ fun VideoMakerScreen(
             }
         }
 
-        // Video Mode Switcher (2D HTML/CSS/SVG Animation vs Gallery Images)
+        // Video Mode Switcher (Cloud 60 FPS Default vs Optional Local Modes)
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -315,30 +334,37 @@ fun VideoMakerScreen(
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     VideoRenderMode.entries.forEach { mode ->
                         val selected = uiState.videoRenderMode == mode
+                        val accentBg = if (mode == VideoRenderMode.CLOUD_60FPS) SignalAmberDim else WaveformTealDim
+                        val accentFg = if (mode == VideoRenderMode.CLOUD_60FPS) SignalAmber else WaveformTeal
                         Surface(
                             onClick = { onSelectRenderMode(mode) },
                             shape = RoundedCornerShape(12.dp),
-                            color = if (selected) WaveformTealDim else StudioSurface,
-                            border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) WaveformTeal else StudioBorder),
+                            color = if (selected) accentBg else StudioSurface,
+                            border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accentFg else StudioBorder),
                             modifier = Modifier
-                                .weight(1f)
                                 .heightIn(min = 48.dp)
                                 .testTag("video_mode_${mode.name.lowercase()}"),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 Icon(
-                                    imageVector = if (mode == VideoRenderMode.ANIMATION_2D) Icons.Rounded.Animation else Icons.Rounded.AddPhotoAlternate,
+                                    imageVector = when (mode) {
+                                        VideoRenderMode.CLOUD_60FPS -> Icons.Rounded.AutoAwesome
+                                        VideoRenderMode.ANIMATION_2D -> Icons.Rounded.Animation
+                                        VideoRenderMode.GALLERY_IMAGES -> Icons.Rounded.AddPhotoAlternate
+                                    },
                                     contentDescription = null,
-                                    tint = if (selected) WaveformTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (selected) accentFg else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(6.dp))
@@ -347,9 +373,8 @@ fun VideoMakerScreen(
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                     ),
-                                    color = if (selected) WaveformTeal else MaterialTheme.colorScheme.onBackground,
+                                    color = if (selected) accentFg else MaterialTheme.colorScheme.onBackground,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -358,8 +383,38 @@ fun VideoMakerScreen(
             }
         }
 
-        // NEW: 2D HTML / CSS / SVG Animation Generator Card (Multi-Provider AI)
-        if (is2dMode) {
+        // Cloud-First 60 FPS Studio Panel (DEFAULT: 0% phone CPU/RAM load!)
+        if (isCloudMode) {
+            item {
+                CloudRenderPanel(
+                    uiState = uiState,
+                    selectedProvider = selectedAnimProvider,
+                    selectedModelId = selectedAnimModelId,
+                    configuredProviders = configuredProviders,
+                    backgroundLayers = backgroundLayers,
+                    activeBgLayerId = activeBgLayerId,
+                    cloudSettings = cloudSettings,
+                    hasGitHubToken = hasGitHubToken,
+                    onSelectProvider = onSelectAnimProvider,
+                    onSelectModel = onSelectAnimModel,
+                    onSelectEngine = onSelectCloudEngine,
+                    onSelectFps = onSelectCloudFps,
+                    onSelectResolution = onSelectCloudResolution,
+                    onSelectBgLayer = onSelectBgLayer,
+                    onPromptChange = onAnimationPromptChange,
+                    onGenerateCloudCode = onGenerateCloudCode,
+                    onGenerateScenes = onGenerateCloudScenes,
+                    onDispatchGitHub = onDispatchGitHub,
+                    onDispatchWebhook = onDispatchWebhook,
+                    onRefreshCloudRuns = onRefreshCloudRuns,
+                    onSaveBundleLocally = onSaveCloudBundle,
+                    onCopyYaml = onCopyCloudYaml,
+                    onCopyScript = onCopyCloudScript,
+                    onToggleLightPreview = onToggleLightPreview,
+                    onOpenSettingsHint = onGoToSettings,
+                )
+            }
+        } else if (is2dMode) {
             item {
                 Animation2dGeneratorCard(
                     uiState = uiState,
@@ -513,7 +568,7 @@ fun VideoMakerScreen(
                         }
                     }
 
-                    if (!is2dMode) {
+                    if (!is2dMode && !isCloudMode) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -543,7 +598,8 @@ fun VideoMakerScreen(
             }
         }
 
-        // Render Button & Live Progress
+        // Local Render Button & Live Progress (ONLY shown in optional local fallback modes!)
+        if (!isCloudMode) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (uiState.isRenderingVideo) {
@@ -671,6 +727,7 @@ fun VideoMakerScreen(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -907,33 +964,49 @@ private fun Animation2dGeneratorCard(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun HtmlAnimationPreviewWebView(htmlContent: String) {
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { ctx ->
-            WebView(ctx).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                setBackgroundColor(android.graphics.Color.parseColor("#0E1116"))
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.defaultTextEncodingName = "utf-8"
-                webChromeClient = WebChromeClient()
-                webViewClient = WebViewClient()
-                tag = htmlContent.hashCode()
-                loadDataWithBaseURL(null, htmlContent, "text/html", "UTF-8", null)
-            }
-        },
-        update = { webView ->
-            val nextHash = htmlContent.hashCode()
-            if (webView.tag != nextHash) {
-                webView.tag = nextHash
-                webView.loadDataWithBaseURL(null, htmlContent, "text/html", "UTF-8", null)
-            }
-        },
-    )
+internal fun HtmlAnimationPreviewWebView(
+    htmlContent: String,
+    aspect: VideoAspect = VideoAspect.REELS_9_16,
+) {
+    val heightDp = when (aspect) {
+        VideoAspect.YOUTUBE_16_9 -> 200.dp
+        VideoAspect.SQUARE_1_1 -> 260.dp
+        VideoAspect.REELS_9_16 -> 320.dp
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(heightDp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.Black),
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.defaultTextEncodingName = "utf-8"
+                    webChromeClient = WebChromeClient()
+                    webViewClient = WebViewClient()
+                    tag = htmlContent.hashCode()
+                    loadDataWithBaseURL(null, htmlContent, "text/html", "UTF-8", null)
+                }
+            },
+            update = { webView ->
+                val nextHash = htmlContent.hashCode()
+                if (webView.tag != nextHash) {
+                    webView.tag = nextHash
+                    webView.loadDataWithBaseURL(null, htmlContent, "text/html", "UTF-8", null)
+                }
+            },
+        )
+    }
 }

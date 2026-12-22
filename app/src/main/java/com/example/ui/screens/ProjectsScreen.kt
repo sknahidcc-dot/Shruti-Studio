@@ -65,9 +65,16 @@ import java.util.Locale
 fun ProjectsScreen(
     projects: List<SavedProject>,
     voiceClips: List<GeneratedVoiceClip>,
+    managedFiles: List<com.example.data.local.ManagedOutputFile>,
     activeClipPath: String?,
     isClipPlaying: Boolean,
     onNewProject: () -> Unit,
+    onExportBackupJson: () -> Unit,
+    onImportBackupJson: () -> Unit,
+    onRefreshFiles: () -> Unit,
+    onShareManagedFile: (com.example.data.local.ManagedOutputFile) -> Unit,
+    onExportManagedFile: (com.example.data.local.ManagedOutputFile) -> Unit,
+    onDeleteManagedFile: (com.example.data.local.ManagedOutputFile) -> Unit,
     onOpenProject: (SavedProject) -> Unit,
     onDeleteProject: (SavedProject) -> Unit,
     onPlayVoiceClip: (GeneratedVoiceClip) -> Unit,
@@ -116,6 +123,53 @@ fun ProjectsScreen(
                     Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("নতুন")
+                }
+            }
+        }
+
+        // Offline JSON Backup & Restore Card (API keys excluded for safety)
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = StudioSurface,
+                border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.5f)),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "অফলাইন JSON ব্যাকআপ ও রিস্টোর",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Text(
+                        text = "সব প্রজেক্ট, সিন, SRT, ক্যারেক্টার ও ব্যাকগ্রাউন্ড প্যালেট নিরাপদ JSON ফাইলে সংরক্ষণ করুন। (API কী ও Token এতে রাখা হয় না।)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onExportBackupJson,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = WaveformTeal,
+                                contentColor = androidx.compose.ui.graphics.Color.White,
+                            ),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("export_backup_json_button"),
+                        ) {
+                            Text("ব্যাকআপ সেভ (JSON)")
+                        }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = onImportBackupJson,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SignalAmber),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("import_backup_json_button"),
+                        ) {
+                            Text("রিস্টোর করুন", color = SignalAmber)
+                        }
+                    }
                 }
             }
         }
@@ -270,6 +324,77 @@ fun ProjectsScreen(
                             IconButton(onClick = { onDeleteVoiceClip(clip) }) {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "মুছুন", tint = CoralPulse.copy(alpha = 0.85f))
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Output / Download Manager Section
+        item {
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SectionTitle(
+                    icon = Icons.Rounded.FileDownload,
+                    title = "ডাউনলোড ও আউটপুট ফাইল (${managedFiles.size})",
+                )
+                androidx.compose.material3.TextButton(
+                    onClick = onRefreshFiles,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("রিফ্রেশ", color = WaveformTeal)
+                }
+            }
+        }
+        if (managedFiles.isEmpty()) {
+            item {
+                EmptyLibraryCard(
+                    icon = Icons.Rounded.FileDownload,
+                    title = "কোনো জেনারেটেড ফাইল নেই",
+                    subtitle = "ক্লাউড YAML, কোড, JSON ব্যাকআপ, MP3 বা MP4 তৈরি হলে এখানে তালিকা দেখাবে।",
+                )
+            }
+        } else {
+            items(managedFiles, key = { "mf_${it.filePath}" }) { f ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = StudioSurface,
+                    border = BorderStroke(1.dp, StudioBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                f.fileName,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${f.category.labelBn} • ${f.sizeLabel} • ${formatDate(f.modifiedAtMs)}",
+                                style = TimecodeTextStyle,
+                                color = WaveformTeal,
+                                maxLines = 1,
+                            )
+                        }
+                        IconButton(onClick = { onShareManagedFile(f) }) {
+                            Icon(Icons.Rounded.OpenInNew, contentDescription = "শেয়ার", tint = WaveformTeal)
+                        }
+                        IconButton(onClick = { onExportManagedFile(f) }) {
+                            Icon(Icons.Rounded.FileDownload, contentDescription = "সেভ করুন", tint = SignalAmber)
+                        }
+                        IconButton(onClick = { onDeleteManagedFile(f) }) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "মুছুন", tint = CoralPulse.copy(alpha = 0.85f))
                         }
                     }
                 }

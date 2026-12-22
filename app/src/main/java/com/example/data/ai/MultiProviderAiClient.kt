@@ -60,7 +60,7 @@ object MultiProviderAiClient {
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) { "${provider.shortLabel} API Key খালি।" }
-        val resolvedModel = modelName.ifBlank { provider.defaultModelId }
+        val resolvedModel = AiProvider.migrateLegacyModelId(provider, modelName)
 
         when (provider) {
             AiProvider.GEMINI -> {

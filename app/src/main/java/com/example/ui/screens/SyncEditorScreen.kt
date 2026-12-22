@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -142,6 +143,8 @@ fun SyncEditorScreen(
     onLoopCue: (SrtCue) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
+    onOpenAudioTrim: () -> Unit = {},
+    onExportAudioMp3: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -258,13 +261,31 @@ fun SyncEditorScreen(
                     tag = "import_audio_button",
                 )
                 StudioPillAction(
-                    label = "ভিডিও → SRT",
+                    label = "ভিডিও → MP3/SRT",
                     icon = Icons.Rounded.VideoFile,
                     containerColor = StudioSurfaceElevated,
                     contentColor = SignalAmber,
                     onClick = onImportVideo,
                     tag = "import_video_button",
                 )
+                if (uiState.audioTrack != null) {
+                    StudioPillAction(
+                        label = "অডিও কাটুন",
+                        icon = Icons.Rounded.ContentCut,
+                        containerColor = SignalAmberDim,
+                        contentColor = SignalAmber,
+                        onClick = onOpenAudioTrim,
+                        tag = "open_audio_trim_button",
+                    )
+                    StudioPillAction(
+                        label = if (uiState.isExportingAudioMp3) "MP3 তৈরি..." else "MP3 সেভ",
+                        icon = Icons.Rounded.FileDownload,
+                        containerColor = StudioSurfaceElevated,
+                        contentColor = WaveformTeal,
+                        onClick = { if (!uiState.isExportingAudioMp3) onExportAudioMp3() },
+                        tag = "export_audio_mp3_button",
+                    )
+                }
                 StudioPillAction(
                     label = "SRT আনুন",
                     icon = Icons.Rounded.UploadFile,

@@ -21,6 +21,8 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -28,17 +30,21 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.SrtCue
 import com.example.domain.srt.SrtEngine
@@ -50,14 +56,25 @@ import com.example.ui.theme.StudioSurface
 import com.example.ui.theme.StudioSurfaceElevated
 import com.example.ui.theme.TimecodeTextStyle
 import com.example.ui.theme.WaveformTeal
+import com.example.ui.theme.WaveformTealDim
+import kotlin.math.max
+
+private val CASCADE_GAP_OPTIONS = listOf(
+    0L to "0s",
+    200L to "0.2s",
+    500L to "0.5s",
+    1000L to "1.0s",
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CueEditBottomSheet(
     cue: SrtCue,
+    followingCount: Int = 0,
+    nextCueStartMs: Long? = null,
     currentPlaybackMs: Long,
     onDismiss: () -> Unit,
-    onSave: (SrtCue) -> Unit,
+    onSave: (SrtCue, Boolean, Long) -> Unit,
     onSplit: (SrtCue) -> Unit,
     onMergeNext: (SrtCue) -> Unit,
     onDelete: (SrtCue) -> Unit,
@@ -66,7 +83,19 @@ fun CueEditBottomSheet(
     var text by remember(cue.id) { mutableStateOf(cue.text) }
     var startStr by remember(cue.id) { mutableStateOf(SrtEngine.formatTimestamp(cue.startMs)) }
     var endStr by remember(cue.id) { mutableStateOf(SrtEngine.formatTimestamp(cue.endMs)) }
+    var cascadeFollowing by remember(cue.id) { mutableStateOf(true) }
+    var cascadeGapMs by remember(cue.id) { mutableLongStateOf(1000L) }
     var validationError by remember { mutableStateOf<String?>(null) }
+
+    val parsedEndMs = SrtEngine.parseTimestampMs(endStr)
+    val previewNextStartMs = remember(parsedEndMs, cue.endMs, nextCueStartMs, cascadeGapMs, cascadeFollowing) {
+        if (!cascadeFollowing || parsedEndMs == null || nextCueStartMs == null) null
+        else {
+            val delta = parsedEndMs - cue.endMs
+            val minAllowed = parsedEndMs + cascadeGapMs
+            max((nextCueStartMs + delta).coerceAtLeast(0L), minAllowed)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -192,6 +221,83 @@ fun CueEditBottomSheet(
                 }
             }
 
+            // Auto-Cascade Following Cues Card
+            if (followingCount > 0) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = StudioSurfaceElevated,
+                    border = BorderStroke(
+                        1.dp,
+                        if (cascadeFollowing) WaveformTeal.copy(alpha = 0.65f) else StudioBorder,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = "পরের লাইনগুলো অটো আপডেট করুন",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (cascadeFollowing) WaveformTeal else MaterialTheme.colorScheme.onBackground,
+                                )
+                                Text(
+                                    text = if (previewNextStartMs != null && nextCueStartMs != null) {
+                                        "পরের $followingCount টি লাইন সাজানো হবে (পরেরটি শুরু: ${SrtEngine.formatClockShort(previewNextStartMs)})"
+                                    } else {
+                                        "টাইমস্ট্যাম্প বদলালে পরের $followingCount টি লাইন ওভারল্যাপ ছাড়া অটো সরে যাবে"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = cascadeFollowing,
+                                onCheckedChange = { cascadeFollowing = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = WaveformTeal,
+                                    checkedThumbColor = StudioSurface,
+                                ),
+                                modifier = Modifier.testTag("cascade_toggle_switch"),
+                            )
+                        }
+
+                        if (cascadeFollowing) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "গ্যাপ:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                CASCADE_GAP_OPTIONS.forEach { (gapMs, label) ->
+                                    val selected = cascadeGapMs == gapMs
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { cascadeGapMs = gapMs },
+                                        label = { Text(label, style = TimecodeTextStyle) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = WaveformTealDim,
+                                            selectedLabelColor = WaveformTeal,
+                                        ),
+                                        modifier = Modifier.testTag("cascade_gap_$label"),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (validationError != null) {
                 Text(
                     text = validationError.orEmpty(),
@@ -258,7 +364,11 @@ fun CueEditBottomSheet(
                             e <= s -> {
                                 validationError = "শেষ সময় অবশ্যই শুরুর সময়ের চেয়ে বড় হতে হবে"
                             }
-                            else -> onSave(cue.copy(startMs = s, endMs = e, text = text.trim()))
+                            else -> onSave(
+                                cue.copy(startMs = s, endMs = e, text = text.trim()),
+                                cascadeFollowing,
+                                cascadeGapMs,
+                            )
                         }
                     },
                     modifier = Modifier

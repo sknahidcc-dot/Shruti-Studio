@@ -97,6 +97,15 @@ fun SettingsScreen(
     studioDefaults: StudioDefaults,
     skills: List<VideoSkillPreset>,
     characters: List<CharacterProfile>,
+    backgroundLayers: List<com.example.data.cloud.BackgroundLayerPreset>,
+    activeBgLayerId: String?,
+    cloudSettings: com.example.data.cloud.CloudRenderSettings,
+    hasGitHubToken: Boolean,
+    onSaveCloudSettings: ((com.example.data.cloud.CloudRenderSettings) -> com.example.data.cloud.CloudRenderSettings) -> Unit,
+    onSaveGitHubToken: (String) -> Unit,
+    onSelectBgLayer: (String?) -> Unit,
+    onAddBgLayer: (name: String, primary: String, secondary: String, accent: String, description: String) -> Unit,
+    onDeleteBgLayer: (String) -> Unit,
     onAddKey: (label: String, key: String, provider: AiProvider) -> Unit,
     onSelectActiveKey: (String) -> Unit,
     onToggleKeyEnabled: (String, Boolean) -> Unit,
@@ -526,6 +535,27 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        // Cloud Render (GitHub Actions & Webhook) Card
+        item {
+            CloudRenderSettingsCard(
+                settings = cloudSettings,
+                hasGitHubToken = hasGitHubToken,
+                onSaveSettings = onSaveCloudSettings,
+                onSaveGitHubToken = onSaveGitHubToken,
+            )
+        }
+
+        // Reusable Background Layers & Color Palettes
+        item {
+            BackgroundLayersCard(
+                layers = backgroundLayers,
+                activeLayerId = activeBgLayerId,
+                onSelectLayer = onSelectBgLayer,
+                onAddLayer = onAddBgLayer,
+                onDeleteLayer = onDeleteBgLayer,
+            )
         }
 
         // Quick 3-step setup guide
