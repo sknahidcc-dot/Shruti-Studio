@@ -938,7 +938,7 @@ class StudioAiRepository(
         intensity: EmotionIntensity,
         onProgress: (String) -> Unit,
     ): MergedVoiceResult {
-        val chunks = StoryScriptSegmenter.splitIntoChunks(scriptText, maxCharsPerChunk = 340)
+        val chunks = StoryScriptSegmenter.splitIntoChunks(scriptText, maxCharsPerChunk = 900)
         if (chunks.isEmpty()) {
             throw IllegalStateException("ভয়েস তৈরির জন্য আগে গল্প বা টেক্সট লিখুন।")
         }

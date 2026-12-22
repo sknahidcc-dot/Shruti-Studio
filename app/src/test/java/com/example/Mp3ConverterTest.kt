@@ -94,4 +94,48 @@ class Mp3ConverterTest {
             mp3File.delete()
         }
     }
+
+    @Test
+    fun extractPcm16_stripsTrailingWavMetadataChunk() {
+        val sampleRate = 24_000
+        val realPcm = ByteArray(1000) { 0x11 }
+        val baseWav = WavEncoder.wrapPcm16MonoToWav(realPcm, sampleRate)
+        // Append a fake trailing LIST metadata chunk after `data`
+        val trailingJunk = ByteArray(256) { 0x7F }
+        val wavWithTrailing = ByteArray(baseWav.size + 8 + trailingJunk.size)
+        System.arraycopy(baseWav, 0, wavWithTrailing, 0, baseWav.size)
+        "LIST".toByteArray(Charsets.US_ASCII).copyInto(wavWithTrailing, baseWav.size)
+        val junkSize = trailingJunk.size
+        wavWithTrailing[baseWav.size + 4] = (junkSize and 0xFF).toByte()
+        wavWithTrailing[baseWav.size + 5] = ((junkSize shr 8) and 0xFF).toByte()
+        wavWithTrailing[baseWav.size + 6] = ((junkSize shr 16) and 0xFF).toByte()
+        wavWithTrailing[baseWav.size + 7] = ((junkSize shr 24) and 0xFF).toByte()
+        trailingJunk.copyInto(wavWithTrailing, baseWav.size + 8)
+
+        val (extracted, rate) = Mp3Converter.extractPcm16(wavWithTrailing, "audio/wav")
+        assertEquals(sampleRate, rate)
+        assertEquals("Trailing metadata must NOT leak into PCM samples", realPcm.size, extracted.size)
+    }
+
+    @Test
+    fun mergeSegmentsWithExactSrt_fadesEdgesToZero() {
+        val sampleRate = 24_000
+        val loudPcm = ByteArray(sampleRate * 2) // 1s loud constant amplitude
+        for (i in 0 until sampleRate) {
+            val v = 12000
+            loudPcm[i * 2] = (v and 0xFF).toByte()
+            loudPcm[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+        val result = Mp3Converter.mergeSegmentsWithExactSrt(
+            segments = listOf(
+                PcmVoiceSegment(text = "পরীক্ষা।", pcmBytes = loudPcm, sampleRate = sampleRate),
+            ),
+            pauseBetweenMs = 0L,
+        )
+        val (mergedPcm, _) = Mp3Converter.extractPcm16(result.combinedWavBytes, "audio/wav")
+        val firstSample = ((mergedPcm[0].toInt() and 0xFF) or (mergedPcm[1].toInt() shl 8)).toShort().toInt()
+        val lastSample = ((mergedPcm[mergedPcm.size - 2].toInt() and 0xFF) or (mergedPcm[mergedPcm.size - 1].toInt() shl 8)).toShort().toInt()
+        assertEquals("Start edge should fade cleanly from 0", 0, firstSample)
+        assertEquals("End edge should fade cleanly to 0", 0, lastSample)
+    }
 }
