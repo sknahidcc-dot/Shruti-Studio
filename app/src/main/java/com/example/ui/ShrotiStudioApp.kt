@@ -470,6 +470,8 @@ fun ShrotiStudioApp(
                                 onSaveCloudSettings = viewModel::updateCloudSettings,
                                 onSaveGitHubToken = viewModel::saveGitHubToken,
                                 onTriggerSceneHtmlRender = viewModel::dispatchSceneHtmlToGitHub,
+                                onUploadHtmlAndRender = viewModel::uploadHtmlAndTriggerGitHubRender,
+                                onUploadAudioToGitHub = viewModel::uploadCloudAudioToGitHub,
                                 onRefreshCloudJobs = viewModel::refreshCloudJobs,
                                 onSelectBgLayer = viewModel::setActiveBackgroundLayer,
                                 onAddBgLayer = viewModel::addBackgroundLayer,

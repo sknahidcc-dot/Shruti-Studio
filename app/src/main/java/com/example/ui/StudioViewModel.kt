@@ -2426,6 +2426,71 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun uploadCloudAudioToGitHub(audioBytes: ByteArray, fileName: String) {
+        val settings = studioPreferences.cloudSettings.value
+        val token = apiKeyManager.getGitHubToken()
+        _uiState.update { it.copy(cloudStatusText = "অডিও '$fileName' GitHub রিপোতে আপলোড হচ্ছে...") }
+        viewModelScope.launch {
+            val res = CloudRenderClient.uploadFileToGitHubRepo(
+                settings = settings,
+                githubToken = token,
+                repoPath = "cloud-render/audio.mp3",
+                fileBytes = audioBytes,
+                commitMessage = "Upload render audio from Shruti Studio: $fileName",
+            )
+            res.onSuccess {
+                val msg = "অডিও '$fileName' সফলভাবে GitHub-এ (cloud-render/audio.mp3) আপলোড হয়েছে! এখন 'রিপো রেন্ডার' বা 'HTML পাঠান' চাপুন।"
+                _uiState.update { state -> state.copy(cloudStatusText = msg) }
+                emitMessage("অডিও GitHub-এ আপলোড সম্পন্ন!")
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "অডিও আপলোড ব্যর্থ।"
+                _uiState.update { state -> state.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
+    fun uploadHtmlAndTriggerGitHubRender(htmlContent: String, fileName: String) {
+        val state = _uiState.value
+        val settings = studioPreferences.cloudSettings.value
+        val token = apiKeyManager.getGitHubToken()
+        val aspect = state.videoAspect
+        _uiState.update { it.copy(cloudStatusText = "'$fileName' GitHub-এ আপলোড করে ৬০ FPS রেন্ডার শুরু হচ্ছে...") }
+        viewModelScope.launch {
+            val uploadRes = CloudRenderClient.uploadFileToGitHubRepo(
+                settings = settings,
+                githubToken = token,
+                repoPath = "cloud-render/scene.html",
+                fileBytes = htmlContent.toByteArray(Charsets.UTF_8),
+                commitMessage = "Upload scene HTML from Shruti Studio: $fileName",
+            )
+            if (uploadRes.isFailure) {
+                val msg = uploadRes.exceptionOrNull()?.localizedMessage ?: "HTML আপলোড ব্যর্থ।"
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+                return@launch
+            }
+            val triggerRes = CloudRenderClient.triggerGitHubActionsWorkflow(
+                settings = settings,
+                githubToken = token,
+                projectTitle = fileName.substringBeforeLast('.').ifBlank { "shruti_cloud_video" }.take(60),
+                aspectRatioKey = aspect.ratioKey,
+                fps = 60,
+                resolutionId = CloudResolutionOption.RES_1080P.id,
+                payloadJson = "",
+            )
+            triggerRes.onSuccess { msg ->
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+                refreshCloudJobs()
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "GitHub Actions শুরু করা যায়নি।"
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
     fun dispatchToCustomWebhook() {
         val settings = studioPreferences.cloudSettings.value
         val payload = buildCurrentCloudPayload()

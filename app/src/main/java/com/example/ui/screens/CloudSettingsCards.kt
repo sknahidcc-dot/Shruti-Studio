@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -83,6 +84,8 @@ fun CloudRenderSettingsCard(
     onSaveSettings: ((CloudRenderSettings) -> CloudRenderSettings) -> Unit,
     onSaveGitHubToken: (String) -> Unit,
     onTriggerSceneHtmlRender: (htmlContent: String?, fileName: String?) -> Unit = { _, _ -> },
+    onUploadHtmlAndRender: (htmlContent: String, fileName: String) -> Unit = { _, _ -> },
+    onUploadAudioToGitHub: (audioBytes: ByteArray, fileName: String) -> Unit = { _, _ -> },
     onRefreshCloudJobs: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -106,7 +109,23 @@ fun CloudRenderSettingsCard(
             context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
         }.getOrNull().orEmpty()
         if (htmlText.isNotBlank()) {
-            onTriggerSceneHtmlRender(htmlText, fileName)
+            onUploadHtmlAndRender(htmlText, fileName)
+        }
+    }
+
+    val mp3Picker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val fileName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } ?: "audio.mp3"
+        val bytes = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull()
+        if (bytes != null && bytes.isNotEmpty()) {
+            onUploadAudioToGitHub(bytes, fileName)
         }
     }
 
@@ -265,10 +284,25 @@ fun CloudRenderSettingsCard(
             HorizontalDivider(color = StudioBorder.copy(alpha = 0.7f))
 
             Text(
-                "Claude AI থেকে নেওয়া .html ফাইল অথবা রিপোর cloud-render/scene.html সরাসরি ৬০ FPS MP4 রেন্ডার করুন:",
+                "১) নিজের MP3 আপলোড করুন, ২) Claude-এর .html ফাইল দিয়ে ৬০ FPS MP4 রেন্ডার শুরু করুন (সর্বোচ্চ ২০ MB):",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            OutlinedButton(
+                onClick = { mp3Picker.launch(arrayOf("audio/mpeg", "audio/mp3", "audio/*")) },
+                enabled = settings.isGitHubConfigured && hasGitHubToken,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, SignalAmber.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("upload_mp3_to_github_button"),
+            ) {
+                Icon(Icons.Rounded.AudioFile, null, tint = SignalAmber, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("১. MP3 অডিও GitHub-এ আপলোড করুন", color = SignalAmber, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -289,7 +323,7 @@ fun CloudRenderSettingsCard(
                 ) {
                     Icon(Icons.Rounded.UploadFile, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("HTML পাঠান", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("২. HTML ও রেন্ডার", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
 
                 OutlinedButton(

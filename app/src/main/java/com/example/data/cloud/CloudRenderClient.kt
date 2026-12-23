@@ -154,6 +154,111 @@ object CloudRenderClient {
         }
     }
 
+    /**
+     * Uploads or replaces a file (e.g. cloud-render/audio.mp3 or cloud-render/scene.html)
+     * directly in the user's GitHub repository via the official Contents REST API.
+     * Supports files up to ~20 MB — completely bypassing the 65 KB workflow_dispatch input cap.
+     */
+    suspend fun uploadFileToGitHubRepo(
+        settings: CloudRenderSettings,
+        githubToken: String,
+        repoPath: String,
+        fileBytes: ByteArray,
+        commitMessage: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (!settings.isGitHubConfigured) {
+            return@withContext Result.failure(
+                IllegalStateException("সেটিংস থেকে আগে GitHub Owner ও Repo নাম সেট করুন।")
+            )
+        }
+        val token = githubToken.trim()
+        if (token.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("আগে আপনার GitHub Token সেভ করুন (Contents: Read and write পারমিশনসহ)।")
+            )
+        }
+        if (fileBytes.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("ফাইলটি খালি।"))
+        }
+        val maxBytes = 20L * 1024L * 1024L
+        if (fileBytes.size > maxBytes) {
+            return@withContext Result.failure(
+                IllegalStateException("ফাইলটি ২০ MB-এর বড় (${fileBytes.size / (1024 * 1024)} MB)। ছোট MP3/HTML ফাইল ব্যবহার করুন।")
+            )
+        }
+
+        val cleanPath = repoPath.trimStart('/')
+        val branch = settings.githubBranch.ifBlank { "main" }
+        val apiUrl = "https://api.github.com/repos/${settings.githubOwner.trim()}/${settings.githubRepo.trim()}/contents/$cleanPath"
+
+        // Step 1: check if file already exists to retrieve its SHA for updating
+        var existingSha: String? = null
+        var getConn: HttpURLConnection? = null
+        try {
+            getConn = (URL("$apiUrl?ref=$branch").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            }
+            if (getConn.responseCode in 200..299) {
+                val raw = BufferedReader(InputStreamReader(getConn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                existingSha = JSONObject(raw).optString("sha").takeIf { it.isNotBlank() }
+            }
+        } catch (_: Exception) {
+            // File may not exist yet or transient error; PUT below will report real error if any
+        } finally {
+            getConn?.disconnect()
+        }
+
+        // Step 2: upload base64 content
+        val contentB64 = Base64.encodeToString(fileBytes, Base64.NO_WRAP)
+        val body = JSONObject()
+            .put("message", commitMessage)
+            .put("content", contentB64)
+            .put("branch", branch)
+        if (!existingSha.isNullOrBlank()) {
+            body.put("sha", existingSha)
+        }
+
+        var putConn: HttpURLConnection? = null
+        try {
+            putConn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "PUT"
+                doOutput = true
+                connectTimeout = 25_000
+                readTimeout = 90_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            OutputStreamWriter(putConn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(body.toString())
+                writer.flush()
+            }
+            val code = putConn.responseCode
+            if (code in 200..299) {
+                Result.success("'$cleanPath' GitHub রিপোতে সফলভাবে আপলোড হয়েছে!")
+            } else if (code == 403) {
+                Result.failure(
+                    IllegalStateException("অনুমতি নেই (HTTP 403): GitHub Token-এ 'Contents: Read and write' পারমিশন চালু করুন।")
+                )
+            } else {
+                val errRaw = putConn.errorStream?.let {
+                    BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
+                }.orEmpty()
+                Result.failure(IllegalStateException("GitHub আপলোড HTTP $code: ${errRaw.take(160)}"))
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("আপলোড ব্যর্থ: ${e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}"))
+        } finally {
+            putConn?.disconnect()
+        }
+    }
+
     suspend fun triggerCustomWebhook(
         webhookUrl: String,
         payloadJson: String,
