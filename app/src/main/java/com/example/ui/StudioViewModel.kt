@@ -2378,6 +2378,54 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun dispatchSceneHtmlToGitHub(htmlContent: String?, fileName: String? = null) {
+        val state = _uiState.value
+        val settings = studioPreferences.cloudSettings.value
+        val token = apiKeyManager.getGitHubToken()
+        val aspect = state.videoAspect
+        val payload = if (htmlContent.isNullOrBlank()) {
+            ""
+        } else {
+            val durationMs = (if (syncPlayer.durationMs.value > 0L) syncPlayer.durationMs.value else state.audioTrack?.durationMs ?: 10_000L)
+                .coerceAtLeast(3_000L)
+            CloudTemplateGenerator.buildPayloadJson(
+                projectTitle = (fileName?.substringBeforeLast('.') ?: state.projectTitle).ifBlank { "shruti_cloud_video" },
+                aspect = aspect,
+                fps = 60,
+                resolution = CloudResolutionOption.RES_1080P,
+                engine = CloudRenderEngine.HTML_PLAYWRIGHT,
+                durationMs = durationMs,
+                scriptText = "",
+                cues = state.cues,
+                animationCode = htmlContent,
+                activeCharacter = null,
+                backgroundLayer = null,
+            )
+        }
+        val label = if (fileName.isNullOrBlank()) "cloud-render/scene.html" else fileName
+        _uiState.update { it.copy(cloudStatusText = "GitHub Actions-এ '$label' ৬০ FPS রেন্ডার পাঠানো হচ্ছে...") }
+        viewModelScope.launch {
+            val res = CloudRenderClient.triggerGitHubActionsWorkflow(
+                settings = settings,
+                githubToken = token,
+                projectTitle = (fileName?.substringBeforeLast('.') ?: "shruti_cloud_video").take(60),
+                aspectRatioKey = aspect.ratioKey,
+                fps = 60,
+                resolutionId = CloudResolutionOption.RES_1080P.id,
+                payloadJson = payload,
+            )
+            res.onSuccess { msg ->
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+                refreshCloudJobs()
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "GitHub Actions পাঠানো যায়নি।"
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
     fun dispatchToCustomWebhook() {
         val settings = studioPreferences.cloudSettings.value
         val payload = buildCurrentCloudPayload()

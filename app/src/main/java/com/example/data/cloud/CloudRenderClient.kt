@@ -38,10 +38,22 @@ object CloudRenderClient {
         }
 
         val url = "https://api.github.com/repos/${settings.githubOwner.trim()}/${settings.githubRepo.trim()}/actions/workflows/${settings.githubWorkflowFile.trim()}/dispatches"
-        val encodedPayload = Base64.encodeToString(
-            payloadJson.toByteArray(Charsets.UTF_8),
-            Base64.NO_WRAP,
-        ).take(45_000) // Stay safely under GitHub workflow_dispatch input size limit (65KB)
+        val encodedPayload = if (payloadJson.isBlank()) {
+            ""
+        } else {
+            val encoded = Base64.encodeToString(
+                payloadJson.toByteArray(Charsets.UTF_8),
+                Base64.NO_WRAP,
+            )
+            if (encoded.length > 58_000) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "এই HTML ফাইলটি বড় (GitHub ইনপুট সীমা ৬৫ KB)। এটি GitHub রিপোর cloud-render/scene.html ফাইলে আপলোড করে 'রিপো ফাইল রেন্ডার' চাপুন।"
+                    )
+                )
+            }
+            encoded
+        }
 
         val inputs = JSONObject()
             .put("project_title", projectTitle.take(60))

@@ -47,7 +47,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import com.example.data.cloud.BackgroundLayerPreset
+import com.example.data.cloud.CloudJobStatus
 import com.example.data.cloud.CloudRenderSettings
 import com.example.ui.theme.CoralPulse
 import com.example.ui.theme.EmeraldSync
@@ -59,20 +71,44 @@ import com.example.ui.theme.StudioPurple
 import com.example.ui.theme.StudioPurpleDim
 import com.example.ui.theme.StudioPurpleLight
 import com.example.ui.theme.StudioSurface
+import com.example.ui.theme.WaveformTeal
 
 @Composable
 fun CloudRenderSettingsCard(
     settings: CloudRenderSettings,
     hasGitHubToken: Boolean,
+    cloudStatusText: String = "",
+    cloudJobs: List<CloudJobStatus> = emptyList(),
+    isCheckingCloudStatus: Boolean = false,
     onSaveSettings: ((CloudRenderSettings) -> CloudRenderSettings) -> Unit,
     onSaveGitHubToken: (String) -> Unit,
+    onTriggerSceneHtmlRender: (htmlContent: String?, fileName: String?) -> Unit = { _, _ -> },
+    onRefreshCloudJobs: () -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     var owner by remember(settings.githubOwner) { mutableStateOf(settings.githubOwner) }
     var repo by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var workflow by remember(settings.githubWorkflowFile) { mutableStateOf(settings.githubWorkflowFile) }
     var branch by remember(settings.githubBranch) { mutableStateOf(settings.githubBranch) }
     var webhook by remember(settings.customWebhookUrl) { mutableStateOf(settings.customWebhookUrl) }
     var tokenInput by remember { mutableStateOf("") }
+
+    val htmlPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val fileName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } ?: "scene.html"
+        val htmlText = runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        }.getOrNull().orEmpty()
+        if (htmlText.isNotBlank()) {
+            onTriggerSceneHtmlRender(htmlText, fileName)
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -224,6 +260,119 @@ fun CloudRenderSettingsCard(
                 Icon(Icons.Rounded.Save, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("ক্লাউড সেটিংস সেভ করুন", fontWeight = FontWeight.Bold)
+            }
+
+            HorizontalDivider(color = StudioBorder.copy(alpha = 0.7f))
+
+            Text(
+                "Claude AI থেকে নেওয়া .html ফাইল অথবা রিপোর cloud-render/scene.html সরাসরি ৬০ FPS MP4 রেন্ডার করুন:",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = { htmlPicker.launch(arrayOf("text/html", "text/plain", "*/*")) },
+                    enabled = settings.isGitHubConfigured && hasGitHubToken,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = StudioPurple,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("pick_claude_html_render_button"),
+                ) {
+                    Icon(Icons.Rounded.UploadFile, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("HTML পাঠান", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                OutlinedButton(
+                    onClick = { onTriggerSceneHtmlRender(null, null) },
+                    enabled = settings.isGitHubConfigured && hasGitHubToken,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("trigger_repo_render_button"),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, null, tint = WaveformTeal, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("রিপো রেন্ডার", color = WaveformTeal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            OutlinedButton(
+                onClick = onRefreshCloudJobs,
+                enabled = settings.isGitHubConfigured && !isCheckingCloudStatus,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, StudioBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("refresh_cloud_runs_button"),
+            ) {
+                Icon(Icons.Rounded.Refresh, null, tint = SignalAmber, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (isCheckingCloudStatus) "স্ট্যাটাস দেখা হচ্ছে..." else "সর্বশেষ রেন্ডার স্ট্যাটাস দেখুন",
+                    color = Color.White,
+                )
+            }
+
+            if (cloudStatusText.isNotBlank()) {
+                Text(
+                    text = cloudStatusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = WaveformTeal,
+                )
+            }
+
+            cloudJobs.take(3).forEach { job ->
+                Surface(
+                    onClick = {
+                        if (job.htmlUrl.startsWith("https://")) {
+                            runCatching { uriHandler.openUri(job.htmlUrl) }
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = ObsidianBg,
+                    border = BorderStroke(1.dp, StudioBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = job.title.ifBlank { "Cloud Render" },
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = job.statusLabelBn,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (job.conclusion == "success") EmeraldSync else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        if (job.htmlUrl.startsWith("https://")) {
+                            Icon(Icons.Rounded.OpenInNew, contentDescription = "GitHub-এ খুলুন", tint = SignalAmber, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
             }
         }
     }

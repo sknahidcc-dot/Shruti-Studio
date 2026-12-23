@@ -101,8 +101,13 @@ fun SettingsScreen(
     activeBgLayerId: String?,
     cloudSettings: com.example.data.cloud.CloudRenderSettings,
     hasGitHubToken: Boolean,
+    cloudStatusText: String = "",
+    cloudJobs: List<com.example.data.cloud.CloudJobStatus> = emptyList(),
+    isCheckingCloudStatus: Boolean = false,
     onSaveCloudSettings: ((com.example.data.cloud.CloudRenderSettings) -> com.example.data.cloud.CloudRenderSettings) -> Unit,
     onSaveGitHubToken: (String) -> Unit,
+    onTriggerSceneHtmlRender: (htmlContent: String?, fileName: String?) -> Unit = { _, _ -> },
+    onRefreshCloudJobs: () -> Unit = {},
     onSelectBgLayer: (String?) -> Unit,
     onAddBgLayer: (name: String, primary: String, secondary: String, accent: String, description: String) -> Unit,
     onDeleteBgLayer: (String) -> Unit,
@@ -542,8 +547,13 @@ fun SettingsScreen(
             CloudRenderSettingsCard(
                 settings = cloudSettings,
                 hasGitHubToken = hasGitHubToken,
+                cloudStatusText = cloudStatusText,
+                cloudJobs = cloudJobs,
+                isCheckingCloudStatus = isCheckingCloudStatus,
                 onSaveSettings = onSaveCloudSettings,
                 onSaveGitHubToken = onSaveGitHubToken,
+                onTriggerSceneHtmlRender = onTriggerSceneHtmlRender,
+                onRefreshCloudJobs = onRefreshCloudJobs,
             )
         }
 
