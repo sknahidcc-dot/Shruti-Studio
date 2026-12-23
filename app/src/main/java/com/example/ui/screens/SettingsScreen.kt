@@ -107,8 +107,8 @@ fun SettingsScreen(
     onSaveCloudSettings: ((com.example.data.cloud.CloudRenderSettings) -> com.example.data.cloud.CloudRenderSettings) -> Unit,
     onSaveGitHubToken: (String) -> Unit,
     onTriggerSceneHtmlRender: (htmlContent: String?, fileName: String?) -> Unit = { _, _ -> },
-    onUploadHtmlAndRender: (htmlContent: String, fileName: String) -> Unit = { _, _ -> },
-    onUploadAudioToGitHub: (audioBytes: ByteArray, fileName: String) -> Unit = { _, _ -> },
+    onUploadBundleAndRender: (audioBytes: ByteArray?, audioName: String?, htmlContent: String, htmlName: String) -> Unit = { _, _, _, _ -> },
+    onAutoSetupRepo: () -> Unit = {},
     onRefreshCloudJobs: () -> Unit = {},
     onSelectBgLayer: (String?) -> Unit,
     onAddBgLayer: (name: String, primary: String, secondary: String, accent: String, description: String) -> Unit,
@@ -555,8 +555,8 @@ fun SettingsScreen(
                 onSaveSettings = onSaveCloudSettings,
                 onSaveGitHubToken = onSaveGitHubToken,
                 onTriggerSceneHtmlRender = onTriggerSceneHtmlRender,
-                onUploadHtmlAndRender = onUploadHtmlAndRender,
-                onUploadAudioToGitHub = onUploadAudioToGitHub,
+                onUploadBundleAndRender = onUploadBundleAndRender,
+                onAutoSetupRepo = onAutoSetupRepo,
                 onRefreshCloudJobs = onRefreshCloudJobs,
             )
         }

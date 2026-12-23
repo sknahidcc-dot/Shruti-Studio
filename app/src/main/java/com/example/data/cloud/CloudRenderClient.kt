@@ -85,6 +85,12 @@ object CloudRenderClient {
             val code = conn.responseCode
             if (code in 200..299) {
                 Result.success("GitHub Actions ক্লাউডে ৬০ FPS রেন্ডার জব পাঠানো হয়েছে!")
+            } else if (code == 404) {
+                Result.failure(
+                    IllegalStateException(
+                        "HTTP 404: '${settings.githubOwner.trim()}/${settings.githubRepo.trim()}' রিপোর '${settings.githubBranch.ifBlank { "main" }}' ব্রাঞ্চে '.github/workflows/${settings.githubWorkflowFile.trim()}' ফাইলটি পাওয়া যায়নি! নিচের 'রিপো অটো-সেটআপ' বাটনে চাপুন।"
+                    )
+                )
             } else {
                 val errRaw = conn.errorStream?.let {
                     BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
@@ -243,8 +249,17 @@ object CloudRenderClient {
             if (code in 200..299) {
                 Result.success("'$cleanPath' GitHub রিপোতে সফলভাবে আপলোড হয়েছে!")
             } else if (code == 403) {
+                val hint = if (cleanPath.startsWith(".github/workflows/")) {
+                    "অনুমতি নেই (HTTP 403): GitHub Token-এ 'workflow' (Classic) অথবা 'Workflows: Read and write' ও 'Contents: Read and write' পারমিশন চালু করুন।"
+                } else {
+                    "অনুমতি নেই (HTTP 403): GitHub Token-এ 'Contents: Read and write' (বা Classic-এ 'repo') পারমিশন চালু করুন।"
+                }
+                Result.failure(IllegalStateException(hint))
+            } else if (code == 404) {
                 Result.failure(
-                    IllegalStateException("অনুমতি নেই (HTTP 403): GitHub Token-এ 'Contents: Read and write' পারমিশন চালু করুন।")
+                    IllegalStateException(
+                        "HTTP 404: '${settings.githubOwner.trim()}/${settings.githubRepo.trim()}' রিপো বা ব্রাঞ্চ '${branch}' পাওয়া যায়নি। Owner, Repo নাম ও Token পারমিশন যাচাই করুন।"
+                    )
                 )
             } else {
                 val errRaw = putConn.errorStream?.let {

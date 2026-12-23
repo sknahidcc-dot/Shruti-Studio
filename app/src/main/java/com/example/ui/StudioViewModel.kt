@@ -27,6 +27,7 @@ import android.provider.OpenableColumns
 import com.example.data.cloud.BackgroundLayerPreset
 import com.example.data.cloud.CloudJobStatus
 import com.example.data.cloud.CloudRenderClient
+import com.example.data.cloud.CloudRepoBootstrap
 import com.example.data.cloud.CloudRenderEngine
 import com.example.data.cloud.CloudRenderSettings
 import com.example.data.cloud.CloudResolutionOption
@@ -2488,6 +2489,128 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(cloudStatusText = msg) }
                 emitMessage(msg)
             }
+        }
+    }
+
+    fun uploadBundleAndTriggerGitHubRender(
+        audioBytes: ByteArray?,
+        audioFileName: String?,
+        htmlContent: String,
+        htmlFileName: String,
+    ) {
+        val state = _uiState.value
+        val settings = studioPreferences.cloudSettings.value
+        val token = apiKeyManager.getGitHubToken()
+        val aspect = state.videoAspect
+        val totalSteps = if (audioBytes != null && audioBytes.isNotEmpty()) 3 else 2
+
+        viewModelScope.launch {
+            var step = 1
+            if (audioBytes != null && audioBytes.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(cloudStatusText = "ধাপ $step/$totalSteps: অডিও '${audioFileName ?: "audio.mp3"}' আপলোড হচ্ছে...")
+                }
+                val audioRes = CloudRenderClient.uploadFileToGitHubRepo(
+                    settings = settings,
+                    githubToken = token,
+                    repoPath = "cloud-render/audio.mp3",
+                    fileBytes = audioBytes,
+                    commitMessage = "Upload audio from Shruti Studio: ${audioFileName ?: "audio.mp3"}",
+                )
+                if (audioRes.isFailure) {
+                    val msg = audioRes.exceptionOrNull()?.localizedMessage ?: "অডিও আপলোড ব্যর্থ।"
+                    _uiState.update { it.copy(cloudStatusText = msg) }
+                    emitMessage(msg)
+                    return@launch
+                }
+                step++
+            }
+
+            _uiState.update {
+                it.copy(cloudStatusText = "ধাপ $step/$totalSteps: HTML '$htmlFileName' আপলোড হচ্ছে...")
+            }
+            val htmlRes = CloudRenderClient.uploadFileToGitHubRepo(
+                settings = settings,
+                githubToken = token,
+                repoPath = "cloud-render/scene.html",
+                fileBytes = htmlContent.toByteArray(Charsets.UTF_8),
+                commitMessage = "Upload scene HTML from Shruti Studio: $htmlFileName",
+            )
+            if (htmlRes.isFailure) {
+                val msg = htmlRes.exceptionOrNull()?.localizedMessage ?: "HTML আপলোড ব্যর্থ।"
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+                return@launch
+            }
+
+            step++
+            _uiState.update {
+                it.copy(cloudStatusText = "ধাপ $step/$totalSteps: GitHub Actions-এ ৬০ FPS রেন্ডার শুরু হচ্ছে...")
+            }
+            val triggerRes = CloudRenderClient.triggerGitHubActionsWorkflow(
+                settings = settings,
+                githubToken = token,
+                projectTitle = htmlFileName.substringBeforeLast('.').ifBlank { "shruti_cloud_video" }.take(60),
+                aspectRatioKey = aspect.ratioKey,
+                fps = 60,
+                resolutionId = CloudResolutionOption.RES_1080P.id,
+                payloadJson = "",
+            )
+            triggerRes.onSuccess {
+                val okMsg = "সফল! অডিও ও HTML আপলোড হয়েছে এবং GitHub-এ ৬০ FPS রেন্ডার শুরু হয়েছে।"
+                _uiState.update { it.copy(cloudStatusText = okMsg) }
+                emitMessage("রেন্ডার শুরু হয়েছে!")
+                refreshCloudJobs()
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "GitHub Actions শুরু করা যায়নি।"
+                _uiState.update { it.copy(cloudStatusText = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
+    fun autoSetupGitHubRenderRepo() {
+        val settings = studioPreferences.cloudSettings.value
+        val token = apiKeyManager.getGitHubToken()
+        val workflowFileName = settings.githubWorkflowFile.trim().ifBlank { "render-video.yml" }
+        _uiState.update { it.copy(cloudStatusText = "রিপোজিটরিতে প্রয়োজনীয় ৩টি ফাইল অটো-সেটআপ হচ্ছে (১/৩)...") }
+        viewModelScope.launch {
+            val files = listOf(
+                Triple(
+                    ".github/workflows/$workflowFileName",
+                    CloudRepoBootstrap.renderVideoWorkflowYaml.toByteArray(Charsets.UTF_8),
+                    "Add Shruti Studio 60FPS cloud render workflow",
+                ),
+                Triple(
+                    "cloud-render/render_playwright.mjs",
+                    CloudRepoBootstrap.renderPlaywrightMjs.toByteArray(Charsets.UTF_8),
+                    "Add Playwright 60FPS frame-accurate renderer",
+                ),
+                Triple(
+                    "cloud-render/scene.html",
+                    CloudRepoBootstrap.starterSceneHtml.toByteArray(Charsets.UTF_8),
+                    "Add starter Bengali scene.html",
+                ),
+            )
+            files.forEachIndexed { idx, (path, bytes, msg) ->
+                _uiState.update { it.copy(cloudStatusText = "আপলোড হচ্ছে (${idx + 1}/3): $path") }
+                val res = CloudRenderClient.uploadFileToGitHubRepo(
+                    settings = settings,
+                    githubToken = token,
+                    repoPath = path,
+                    fileBytes = bytes,
+                    commitMessage = msg,
+                )
+                if (res.isFailure) {
+                    val errMsg = res.exceptionOrNull()?.localizedMessage ?: "$path আপলোড ব্যর্থ।"
+                    _uiState.update { it.copy(cloudStatusText = errMsg) }
+                    emitMessage(errMsg)
+                    return@launch
+                }
+            }
+            val doneMsg = "রিপো সেটআপ সম্পন্ন! এখন '১. MP3 আপলোড' এবং '২. HTML রেন্ডার' বা 'রিপো রেন্ডার' ব্যবহার করতে পারবেন।"
+            _uiState.update { it.copy(cloudStatusText = doneMsg) }
+            emitMessage("রিপো অটো-সেটআপ সফল!")
         }
     }
 

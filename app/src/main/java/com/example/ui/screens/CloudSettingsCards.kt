@@ -51,6 +51,13 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -84,8 +91,8 @@ fun CloudRenderSettingsCard(
     onSaveSettings: ((CloudRenderSettings) -> CloudRenderSettings) -> Unit,
     onSaveGitHubToken: (String) -> Unit,
     onTriggerSceneHtmlRender: (htmlContent: String?, fileName: String?) -> Unit = { _, _ -> },
-    onUploadHtmlAndRender: (htmlContent: String, fileName: String) -> Unit = { _, _ -> },
-    onUploadAudioToGitHub: (audioBytes: ByteArray, fileName: String) -> Unit = { _, _ -> },
+    onUploadBundleAndRender: (audioBytes: ByteArray?, audioName: String?, htmlContent: String, htmlName: String) -> Unit = { _, _, _, _ -> },
+    onAutoSetupRepo: () -> Unit = {},
     onRefreshCloudJobs: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -96,6 +103,13 @@ fun CloudRenderSettingsCard(
     var branch by remember(settings.githubBranch) { mutableStateOf(settings.githubBranch) }
     var webhook by remember(settings.customWebhookUrl) { mutableStateOf(settings.customWebhookUrl) }
     var tokenInput by remember { mutableStateOf("") }
+
+    // Staged files before uploading together
+    var selectedAudioBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var selectedAudioName by remember { mutableStateOf<String?>(null) }
+    var selectedHtmlText by remember { mutableStateOf<String?>(null) }
+    var selectedHtmlName by remember { mutableStateOf<String?>(null) }
+    var showAdvancedRepoOptions by remember { mutableStateOf(false) }
 
     val htmlPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -109,7 +123,8 @@ fun CloudRenderSettingsCard(
             context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
         }.getOrNull().orEmpty()
         if (htmlText.isNotBlank()) {
-            onUploadHtmlAndRender(htmlText, fileName)
+            selectedHtmlText = htmlText
+            selectedHtmlName = fileName
         }
     }
 
@@ -125,7 +140,8 @@ fun CloudRenderSettingsCard(
             context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
         }.getOrNull()
         if (bytes != null && bytes.isNotEmpty()) {
-            onUploadAudioToGitHub(bytes, fileName)
+            selectedAudioBytes = bytes
+            selectedAudioName = fileName
         }
     }
 
@@ -284,64 +300,131 @@ fun CloudRenderSettingsCard(
             HorizontalDivider(color = StudioBorder.copy(alpha = 0.7f))
 
             Text(
-                "১) নিজের MP3 আপলোড করুন, ২) Claude-এর .html ফাইল দিয়ে ৬০ FPS MP4 রেন্ডার শুরু করুন (সর্বোচ্চ ২০ MB):",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                "নতুন ৬০ FPS ভিডিও তৈরি করুন (সর্বোচ্চ ২০ MB):",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = Color.White,
             )
 
-            OutlinedButton(
+            // Step 1: Select MP3 Audio (optional)
+            Surface(
                 onClick = { mp3Picker.launch(arrayOf("audio/mpeg", "audio/mp3", "audio/*")) },
-                enabled = settings.isGitHubConfigured && hasGitHubToken,
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, SignalAmber.copy(alpha = 0.7f)),
+                color = ObsidianBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (selectedAudioName != null) EmeraldSync.copy(alpha = 0.7f) else SignalAmber.copy(alpha = 0.55f),
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
-                    .testTag("upload_mp3_to_github_button"),
+                    .testTag("select_mp3_for_render_button"),
             ) {
-                Icon(Icons.Rounded.AudioFile, null, tint = SignalAmber, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("১. MP3 অডিও GitHub-এ আপলোড করুন", color = SignalAmber, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = { htmlPicker.launch(arrayOf("text/html", "text/plain", "*/*")) },
-                    enabled = settings.isGitHubConfigured && hasGitHubToken,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = StudioPurple,
-                        contentColor = Color.White,
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("pick_claude_html_render_button"),
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.UploadFile, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("২. HTML ও রেন্ডার", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-
-                OutlinedButton(
-                    onClick = { onTriggerSceneHtmlRender(null, null) },
-                    enabled = settings.isGitHubConfigured && hasGitHubToken,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.7f)),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("trigger_repo_render_button"),
-                ) {
-                    Icon(Icons.Rounded.PlayArrow, null, tint = WaveformTeal, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("রিপো রেন্ডার", color = WaveformTeal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(
+                        if (selectedAudioName != null) Icons.Rounded.CheckCircle else Icons.Rounded.AudioFile,
+                        contentDescription = null,
+                        tint = if (selectedAudioName != null) EmeraldSync else SignalAmber,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = selectedAudioName ?: "১. MP3 অডিও বেছে নিন (ঐচ্ছিক)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (selectedAudioName != null) Color.White else SignalAmber,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (selectedAudioName != null) {
+                        IconButton(
+                            onClick = {
+                                selectedAudioBytes = null
+                                selectedAudioName = null
+                            },
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "অডিও বাদ দিন", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
                 }
             }
 
+            // Step 2: Select Claude HTML scene file
+            Surface(
+                onClick = { htmlPicker.launch(arrayOf("text/html", "text/plain", "*/*")) },
+                shape = RoundedCornerShape(12.dp),
+                color = ObsidianBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (selectedHtmlName != null) EmeraldSync.copy(alpha = 0.7f) else StudioPurple.copy(alpha = 0.65f),
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("select_html_for_render_button"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        if (selectedHtmlName != null) Icons.Rounded.CheckCircle else Icons.Rounded.UploadFile,
+                        contentDescription = null,
+                        tint = if (selectedHtmlName != null) EmeraldSync else StudioPurpleLight,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = selectedHtmlName ?: "২. HTML ফাইল বেছে নিন (scene.html)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (selectedHtmlName != null) Color.White else StudioPurpleLight,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (selectedHtmlName != null) {
+                        IconButton(
+                            onClick = {
+                                selectedHtmlText = null
+                                selectedHtmlName = null
+                            },
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "HTML বাদ দিন", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            // Step 3: Single clear primary button -> Upload & Start 60 FPS Render
+            Button(
+                onClick = {
+                    val html = selectedHtmlText ?: return@Button
+                    val hName = selectedHtmlName ?: "scene.html"
+                    onUploadBundleAndRender(selectedAudioBytes, selectedAudioName, html, hName)
+                    selectedAudioBytes = null
+                    selectedAudioName = null
+                    selectedHtmlText = null
+                    selectedHtmlName = null
+                },
+                enabled = settings.isGitHubConfigured && hasGitHubToken && selectedHtmlText != null,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = StudioPurple,
+                    contentColor = Color.White,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .testTag("upload_and_render_button"),
+            ) {
+                Icon(Icons.Rounded.CloudUpload, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("৩. আপলোড ও রেন্ডার শুরু করুন", fontWeight = FontWeight.Bold)
+            }
+
+            // Status refresh
             OutlinedButton(
                 onClick = onRefreshCloudJobs,
                 enabled = settings.isGitHubConfigured && !isCheckingCloudStatus,
@@ -368,43 +451,135 @@ fun CloudRenderSettingsCard(
                 )
             }
 
+            // Recent render jobs with direct download page button when completed
             cloudJobs.take(3).forEach { job ->
+                val isCompleted = job.conclusion == "success"
                 Surface(
-                    onClick = {
-                        if (job.htmlUrl.startsWith("https://")) {
-                            runCatching { uriHandler.openUri(job.htmlUrl) }
-                        }
-                    },
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = ObsidianBg,
-                    border = BorderStroke(1.dp, StudioBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isCompleted) EmeraldSync.copy(alpha = 0.7f) else StudioBorder,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = job.title.ifBlank { "Cloud Render" },
-                                style = MaterialTheme.typography.labelLarge,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = job.statusLabelBn,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (job.conclusion == "success") EmeraldSync else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = job.title.ifBlank { "Cloud Render" },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = job.statusLabelBn,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isCompleted) EmeraldSync else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (!isCompleted && job.htmlUrl.startsWith("https://")) {
+                                IconButton(
+                                    onClick = { runCatching { uriHandler.openUri(job.htmlUrl) } },
+                                ) {
+                                    Icon(Icons.Rounded.OpenInNew, contentDescription = "GitHub-এ দেখুন", tint = SignalAmber, modifier = Modifier.size(18.dp))
+                                }
+                            }
                         }
-                        if (job.htmlUrl.startsWith("https://")) {
-                            Icon(Icons.Rounded.OpenInNew, contentDescription = "GitHub-এ খুলুন", tint = SignalAmber, modifier = Modifier.size(18.dp))
+
+                        if (isCompleted && job.htmlUrl.startsWith("https://")) {
+                            Button(
+                                onClick = { runCatching { uriHandler.openUri(job.htmlUrl) } },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = EmeraldSync,
+                                    contentColor = Color.Black,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("download_rendered_video_button"),
+                            ) {
+                                Icon(Icons.Rounded.FileDownload, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("ভিডিও ডাউনলোড পেজে যান", fontWeight = FontWeight.Bold)
+                            }
                         }
+                    }
+                }
+            }
+
+            // Collapsed advanced repo settings (setup & re-render tucked cleanly away)
+            HorizontalDivider(color = StudioBorder.copy(alpha = 0.5f))
+            Surface(
+                onClick = { showAdvancedRepoOptions = !showAdvancedRepoOptions },
+                shape = RoundedCornerShape(10.dp),
+                color = Color.Transparent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("toggle_advanced_repo_options"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "রিপো অ্যাডভান্সড সেটিংস",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Icon(
+                        if (showAdvancedRepoOptions) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = "অ্যাডভান্সড অপশন খুলুন বা বন্ধ করুন",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (showAdvancedRepoOptions) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "এগুলো প্রতিদিন ব্যবহারের দরকার নেই—শুধু নতুন খালি রিপো সেটআপ করতে বা আগের ফাইল দিয়ে আবার রেন্ডার করতে ব্যবহার করুন।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = onAutoSetupRepo,
+                        enabled = settings.isGitHubConfigured && hasGitHubToken,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, EmeraldSync.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("auto_setup_github_repo_button"),
+                    ) {
+                        Icon(Icons.Rounded.Build, null, tint = EmeraldSync, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("নতুন রিপো অটো সেটআপ করুন (১-ক্লিক)", color = EmeraldSync, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = { onTriggerSceneHtmlRender(null, null) },
+                        enabled = settings.isGitHubConfigured && hasGitHubToken,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("trigger_repo_render_button"),
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, null, tint = WaveformTeal, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("আগের ফাইল দিয়ে রেন্ডার করুন", color = WaveformTeal, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
