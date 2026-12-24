@@ -155,8 +155,30 @@ async function main() {
   });
 
   const cdp = await context.newCDPSession(page);
-  const startWall = Date.now();
   const isDeterministic = pageMeta.hasSetFrame || pageMeta.hasSeekTo || pageMeta.hasRenderFrame;
+
+  if (!isDeterministic) {
+    console.log('No window.setFrame/seekTo hook detected — attempting to auto-start HTML player...');
+    const clickedLabel = await page.evaluate(() => {
+      document.querySelectorAll('audio, video').forEach((el) => {
+        try { el.muted = true; } catch {}
+      });
+      const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
+      const playBtn = candidates.find((el) => {
+        const text = `${el.id || ''} ${el.className || ''} ${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`.toLowerCase();
+        return text.includes('play') || text.includes('▶') || text.includes('►') || text.includes('শুরু');
+      });
+      if (playBtn) {
+        playBtn.click();
+        return (playBtn.textContent || playBtn.id || 'button').trim();
+      }
+      return '';
+    });
+    console.log(clickedLabel ? `Auto-clicked Play control: "${clickedLabel}"` : 'No Play button found; capturing live animation.');
+    await page.waitForTimeout(100);
+  }
+
+  const startWall = Date.now();
 
   for (let frame = 0; frame < totalFrames; frame++) {
     const t = frame / args.fps;

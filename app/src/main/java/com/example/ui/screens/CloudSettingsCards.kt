@@ -109,6 +109,7 @@ fun CloudRenderSettingsCard(
     var selectedAudioName by remember { mutableStateOf<String?>(null) }
     var selectedHtmlText by remember { mutableStateOf<String?>(null) }
     var selectedHtmlName by remember { mutableStateOf<String?>(null) }
+    var fileSelectionWarning by remember { mutableStateOf<String?>(null) }
     var showAdvancedRepoOptions by remember { mutableStateOf(false) }
 
     val htmlPicker = rememberLauncherForActivityResult(
@@ -119,13 +120,39 @@ fun CloudRenderSettingsCard(
             ?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             } ?: "scene.html"
-        val htmlText = runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-        }.getOrNull().orEmpty()
-        if (htmlText.isNotBlank()) {
-            selectedHtmlText = htmlText
-            selectedHtmlName = fileName
+        val lowerName = fileName.lowercase()
+        val rawBytes = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull()
+        if (rawBytes == null || rawBytes.isEmpty()) {
+            fileSelectionWarning = "HTML ফাইলটি পড়া যায়নি। আবার চেষ্টা করুন।"
+            return@rememberLauncherForActivityResult
         }
+        val looksBinaryAudio = lowerName.endsWith(".mp3") ||
+            lowerName.endsWith(".wav") ||
+            lowerName.endsWith(".m4a") ||
+            lowerName.endsWith(".ogg") ||
+            lowerName.endsWith(".mp4") ||
+            rawBytes.take(16).any { it == 0.toByte() } ||
+            String(rawBytes, 0, minOf(rawBytes.size, 3), Charsets.US_ASCII) == "ID3" ||
+            String(rawBytes, 0, minOf(rawBytes.size, 4), Charsets.US_ASCII) == "RIFF"
+        val htmlText = String(rawBytes, Charsets.UTF_8)
+        val lowerHtml = htmlText.lowercase()
+        val looksLikeHtml = lowerHtml.contains("<html") ||
+            lowerHtml.contains("<!doctype") ||
+            lowerHtml.contains("<body") ||
+            lowerHtml.contains("<svg") ||
+            lowerHtml.contains("<canvas") ||
+            lowerHtml.contains("<script")
+        if (looksBinaryAudio || !looksLikeHtml) {
+            selectedHtmlText = null
+            selectedHtmlName = null
+            fileSelectionWarning = "'$fileName' সঠিক HTML ফাইল নয়! দয়া করে Claude থেকে পাওয়া .html ফাইলটি ২ নম্বর ঘরে দিন।"
+            return@rememberLauncherForActivityResult
+        }
+        fileSelectionWarning = null
+        selectedHtmlText = htmlText
+        selectedHtmlName = fileName
     }
 
     val mp3Picker = rememberLauncherForActivityResult(
@@ -136,12 +163,20 @@ fun CloudRenderSettingsCard(
             ?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             } ?: "audio.mp3"
+        val lowerName = fileName.lowercase()
+        if (lowerName.endsWith(".html") || lowerName.endsWith(".htm") || lowerName.endsWith(".srt") || lowerName.endsWith(".txt")) {
+            fileSelectionWarning = "'$fileName' অডিও ফাইল নয়! ১ নম্বর ঘরে শুধু MP3/WAV অডিও দিন।"
+            return@rememberLauncherForActivityResult
+        }
         val bytes = runCatching {
             context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
         }.getOrNull()
         if (bytes != null && bytes.isNotEmpty()) {
+            fileSelectionWarning = null
             selectedAudioBytes = bytes
             selectedAudioName = fileName
+        } else {
+            fileSelectionWarning = "অডিও ফাইলটি পড়া যায়নি। আবার চেষ্টা করুন।"
         }
     }
 
@@ -398,10 +433,19 @@ fun CloudRenderSettingsCard(
             }
 
             // Step 3: Single clear primary button -> Upload & Start 60 FPS Render
+            if (!fileSelectionWarning.isNullOrBlank()) {
+                Text(
+                    text = fileSelectionWarning.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CoralPulse,
+                )
+            }
+
             Button(
                 onClick = {
                     val html = selectedHtmlText ?: return@Button
                     val hName = selectedHtmlName ?: "scene.html"
+                    fileSelectionWarning = null
                     onUploadBundleAndRender(selectedAudioBytes, selectedAudioName, html, hName)
                     selectedAudioBytes = null
                     selectedAudioName = null

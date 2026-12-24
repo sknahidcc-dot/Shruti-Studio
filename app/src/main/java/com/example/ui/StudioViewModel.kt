@@ -2498,6 +2498,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         htmlContent: String,
         htmlFileName: String,
     ) {
+        val lowerHtml = htmlContent.lowercase()
+        val isLikelyHtml = (lowerHtml.contains("<html") || lowerHtml.contains("<!doctype") || lowerHtml.contains("<body") || lowerHtml.contains("<svg") || lowerHtml.contains("<canvas") || lowerHtml.contains("<script")) &&
+            !htmlContent.contains('\u0000') &&
+            !htmlContent.startsWith("ID3")
+        if (!isLikelyHtml) {
+            val msg = "'$htmlFileName' সঠিক HTML ফাইল নয়। দয়া করে Claude থেকে নেওয়া .html ফাইলটি দিন।"
+            _uiState.update { it.copy(cloudStatusText = msg) }
+            emitMessage(msg)
+            return
+        }
         val state = _uiState.value
         val settings = studioPreferences.cloudSettings.value
         val token = apiKeyManager.getGitHubToken()

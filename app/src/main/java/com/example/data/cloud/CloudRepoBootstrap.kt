@@ -304,6 +304,21 @@ object CloudRepoBootstrap {
           });
 
           const cdp = await context.newCDPSession(page);
+          const isDeterministic = pageMeta.hasSetFrame || pageMeta.hasSeekTo || pageMeta.hasRenderFrame;
+          if (!isDeterministic) {
+            await page.evaluate(() => {
+              document.querySelectorAll('audio, video').forEach((el) => {
+                try { el.muted = true; } catch {}
+              });
+              const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
+              const playBtn = candidates.find((el) => {
+                const text = `${'$'}{el.id || ''} ${'$'}{el.className || ''} ${'$'}{el.getAttribute('aria-label') || ''} ${'$'}{el.textContent || ''}`.toLowerCase();
+                return text.includes('play') || text.includes('▶') || text.includes('►') || text.includes('শুরু');
+              });
+              if (playBtn) playBtn.click();
+            });
+            await page.waitForTimeout(100);
+          }
           const startWall = Date.now();
 
           for (let frame = 0; frame < totalFrames; frame++) {
