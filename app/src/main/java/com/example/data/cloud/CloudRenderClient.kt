@@ -48,7 +48,7 @@ object CloudRenderClient {
             if (encoded.length > 58_000) {
                 return@withContext Result.failure(
                     IllegalStateException(
-                        "এই HTML ফাইলটি বড় (GitHub ইনপুট সীমা ৬৫ KB)। এটি GitHub রিপোর cloud-render/scene.html ফাইলে আপলোড করে 'রিপো ফাইল রেন্ডার' চাপুন।"
+                        "এই HTML ফাইলটি বড় (GitHub ইনপুট সীমা ৬৫ KB)। '৩. আপলোড ও রেন্ডার শুরু করুন' বাটন ব্যবহার করুন।"
                     )
                 )
             }
@@ -142,6 +142,7 @@ object CloudRenderClient {
                     result.add(
                         CloudJobStatus(
                             runId = item.optLong("id", 0L),
+                            runNumber = item.optInt("run_number", 0),
                             title = item.optString("display_title", item.optString("name", "Cloud Render")),
                             status = item.optString("status", ""),
                             conclusion = item.optString("conclusion", "").takeUnless { it == "null" }.orEmpty(),
@@ -155,6 +156,60 @@ object CloudRenderClient {
             Result.success(result)
         } catch (e: Exception) {
             Result.failure(IllegalStateException("স্ট্যাটাস আনা যায়নি: ${e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}"))
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    suspend fun cancelGitHubWorkflowRun(
+        settings: CloudRenderSettings,
+        githubToken: String,
+        runId: Long,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (!settings.isGitHubConfigured) {
+            return@withContext Result.failure(
+                IllegalStateException("সেটিংস থেকে আগে GitHub Owner ও Repo নাম সেট করুন।")
+            )
+        }
+        val token = githubToken.trim()
+        if (token.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("রেন্ডার ক্যানসেল করতে GitHub Token সেভ থাকতে হবে।")
+            )
+        }
+        if (runId <= 0L) {
+            return@withContext Result.failure(
+                IllegalStateException("ক্যানসেল করার জন্য সঠিক রেন্ডার আইডি পাওয়া যায়নি।")
+            )
+        }
+
+        val url = "https://api.github.com/repos/${settings.githubOwner.trim()}/${settings.githubRepo.trim()}/actions/runs/$runId/cancel"
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = false
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            }
+            val code = conn.responseCode
+            when (code) {
+                in 200..299 -> Result.success("চলমান রেন্ডার ক্যানসেল করার অনুরোধ পাঠানো হয়েছে!")
+                409 -> Result.failure(IllegalStateException("এই রেন্ডারটি ইতিমধ্যেই শেষ হয়ে গেছে বা আর ক্যানসেল করা যাবে না।"))
+                403 -> Result.failure(IllegalStateException("অনুমতি নেই (HTTP 403): GitHub Token-এ 'Actions: Read and write' পারমিশন চালু করুন।"))
+                404 -> Result.failure(IllegalStateException("HTTP 404: রেন্ডার রানটি GitHub-এ পাওয়া যায়নি।"))
+                else -> {
+                    val errRaw = conn.errorStream?.let {
+                        BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
+                    }.orEmpty()
+                    Result.failure(IllegalStateException("ক্যানসেল ব্যর্থ (HTTP $code): ${errRaw.take(140)}"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("ক্যানসেল ব্যর্থ: ${e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}"))
         } finally {
             conn?.disconnect()
         }

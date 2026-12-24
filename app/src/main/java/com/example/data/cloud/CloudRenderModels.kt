@@ -107,6 +107,7 @@ data class CloudRenderSettings(
 
 data class CloudJobStatus(
     val runId: Long = 0L,
+    val runNumber: Int = 0,
     val title: String = "",
     val status: String = "",
     val conclusion: String = "",
@@ -114,13 +115,16 @@ data class CloudJobStatus(
     val artifactsUrl: String = "",
     val updatedAt: String = "",
 ) {
+    val isActive: Boolean
+        get() = status == "queued" || status == "in_progress" || status == "waiting" || status == "requested" || status == "pending"
+
     val statusLabelBn: String
         get() = when {
             conclusion == "success" -> "সম্পন্ন! (ডাউনলোড প্রস্তুত)"
             conclusion == "failure" -> "ব্যর্থ হয়েছে"
             conclusion == "cancelled" -> "বাতিল করা হয়েছে"
             status == "in_progress" -> "ক্লাউডে ৬০ FPS রেন্ডার হচ্ছে..."
-            status == "queued" -> "কিউতে আছে..."
+            status == "queued" || status == "waiting" || status == "requested" || status == "pending" -> "কিউতে আছে..."
             status.isNotBlank() -> status
             else -> "কোনো জব চলছে না"
         }

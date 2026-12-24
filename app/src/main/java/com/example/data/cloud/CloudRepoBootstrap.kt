@@ -40,6 +40,10 @@ object CloudRepoBootstrap {
         permissions:
           contents: read
 
+        concurrency:
+          group: shruti-video-render-${'$'}{{ github.ref }}
+          cancel-in-progress: true
+
         jobs:
           render:
             runs-on: ubuntu-latest

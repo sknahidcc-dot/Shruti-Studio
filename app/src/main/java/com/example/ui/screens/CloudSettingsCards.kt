@@ -52,6 +52,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -59,7 +60,6 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.HorizontalDivider
@@ -88,10 +88,18 @@ fun CloudRenderSettingsCard(
     cloudStatusText: String = "",
     cloudJobs: List<CloudJobStatus> = emptyList(),
     isCheckingCloudStatus: Boolean = false,
+    isDispatchingCloudJob: Boolean = false,
+    isCancellingCloudJob: Boolean = false,
     onSaveSettings: ((CloudRenderSettings) -> CloudRenderSettings) -> Unit,
     onSaveGitHubToken: (String) -> Unit,
-    onTriggerSceneHtmlRender: (htmlContent: String?, fileName: String?) -> Unit = { _, _ -> },
-    onUploadBundleAndRender: (audioBytes: ByteArray?, audioName: String?, htmlContent: String, htmlName: String) -> Unit = { _, _, _, _ -> },
+    onUploadBundleAndRender: (
+        audioBytes: ByteArray?,
+        audioName: String?,
+        htmlContent: String,
+        htmlName: String,
+        onDispatched: () -> Unit,
+    ) -> Unit = { _, _, _, _, _ -> },
+    onCancelCloudJob: (Long) -> Unit = {},
     onAutoSetupRepo: () -> Unit = {},
     onRefreshCloudJobs: () -> Unit = {},
 ) {
@@ -111,6 +119,12 @@ fun CloudRenderSettingsCard(
     var selectedHtmlName by remember { mutableStateOf<String?>(null) }
     var fileSelectionWarning by remember { mutableStateOf<String?>(null) }
     var showAdvancedRepoOptions by remember { mutableStateOf(false) }
+    var showOlderRuns by remember { mutableStateOf(false) }
+
+    val activeCloudJob = cloudJobs.firstOrNull { it.isActive }
+    val featuredJob = activeCloudJob ?: cloudJobs.firstOrNull()
+    val olderJobs = if (featuredJob != null) cloudJobs.filterNot { it.runId == featuredJob.runId }.take(4) else emptyList()
+    val isRenderLocked = isDispatchingCloudJob || isCancellingCloudJob || activeCloudJob != null
 
     val htmlPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -446,13 +460,14 @@ fun CloudRenderSettingsCard(
                     val html = selectedHtmlText ?: return@Button
                     val hName = selectedHtmlName ?: "scene.html"
                     fileSelectionWarning = null
-                    onUploadBundleAndRender(selectedAudioBytes, selectedAudioName, html, hName)
-                    selectedAudioBytes = null
-                    selectedAudioName = null
-                    selectedHtmlText = null
-                    selectedHtmlName = null
+                    onUploadBundleAndRender(selectedAudioBytes, selectedAudioName, html, hName) {
+                        selectedAudioBytes = null
+                        selectedAudioName = null
+                        selectedHtmlText = null
+                        selectedHtmlName = null
+                    }
                 },
-                enabled = settings.isGitHubConfigured && hasGitHubToken && selectedHtmlText != null,
+                enabled = settings.isGitHubConfigured && hasGitHubToken && selectedHtmlText != null && !isRenderLocked,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = StudioPurple,
@@ -465,7 +480,29 @@ fun CloudRenderSettingsCard(
             ) {
                 Icon(Icons.Rounded.CloudUpload, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("৩. আপলোড ও রেন্ডার শুরু করুন", fontWeight = FontWeight.Bold)
+                val buttonLabel = when {
+                    isDispatchingCloudJob -> "পাঠানো হচ্ছে... অপেক্ষা করুন"
+                    isCancellingCloudJob -> "ক্যানসেল হচ্ছে... অপেক্ষা করুন"
+                    activeCloudJob != null -> {
+                        val runTag = if (activeCloudJob.runNumber > 0) " (#${activeCloudJob.runNumber})" else ""
+                        "রেন্ডার চলছে$runTag — অপেক্ষা করুন"
+                    }
+                    else -> "৩. আপলোড ও রেন্ডার শুরু করুন"
+                }
+                Text(
+                    buttonLabel,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (activeCloudJob != null && !isDispatchingCloudJob) {
+                Text(
+                    text = "একটি রেন্ডার শেষ বা ক্যানসেল না হওয়া পর্যন্ত নতুন রেন্ডার শুরু করা যাবে না।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SignalAmber,
+                )
             }
 
             // Status refresh
@@ -495,17 +532,30 @@ fun CloudRenderSettingsCard(
                 )
             }
 
-            // Recent render jobs with direct download page button when completed
-            cloudJobs.take(3).forEach { job ->
+            // Featured single latest (or active) render job
+            featuredJob?.let { job ->
                 val isCompleted = job.conclusion == "success"
+                val isRunning = job.isActive
+                val isFailed = job.conclusion == "failure"
+                val borderColor = when {
+                    isRunning -> SignalAmber.copy(alpha = 0.75f)
+                    isCompleted -> EmeraldSync.copy(alpha = 0.75f)
+                    isFailed -> CoralPulse.copy(alpha = 0.65f)
+                    else -> StudioBorder
+                }
+                val statusColor = when {
+                    isRunning -> SignalAmber
+                    isCompleted -> EmeraldSync
+                    isFailed -> CoralPulse
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = ObsidianBg,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isCompleted) EmeraldSync.copy(alpha = 0.7f) else StudioBorder,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, borderColor),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("featured_cloud_run_card"),
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
@@ -517,7 +567,7 @@ fun CloudRenderSettingsCard(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = job.title.ifBlank { "Cloud Render" },
+                                    text = if (job.runNumber > 0) "#${job.runNumber} • ${job.title.ifBlank { "Cloud Render" }}" else job.title.ifBlank { "Cloud Render" },
                                     style = MaterialTheme.typography.labelLarge,
                                     color = Color.White,
                                     maxLines = 1,
@@ -526,7 +576,7 @@ fun CloudRenderSettingsCard(
                                 Text(
                                     text = job.statusLabelBn,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (isCompleted) EmeraldSync else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = statusColor,
                                     maxLines = 1,
                                 )
                             }
@@ -536,6 +586,27 @@ fun CloudRenderSettingsCard(
                                 ) {
                                     Icon(Icons.Rounded.OpenInNew, contentDescription = "GitHub-এ দেখুন", tint = SignalAmber, modifier = Modifier.size(18.dp))
                                 }
+                            }
+                        }
+
+                        if (isRunning) {
+                            OutlinedButton(
+                                onClick = { onCancelCloudJob(job.runId) },
+                                enabled = hasGitHubToken && !isCancellingCloudJob && !isDispatchingCloudJob && job.runId > 0L,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, CoralPulse.copy(alpha = 0.8f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cancel_cloud_render_button"),
+                            ) {
+                                Icon(Icons.Rounded.Cancel, null, tint = CoralPulse, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (isCancellingCloudJob) "ক্যানসেল হচ্ছে..." else "চলমান রেন্ডার ক্যানসেল করুন",
+                                    color = CoralPulse,
+                                    fontWeight = FontWeight.Bold,
+                                )
                             }
                         }
 
@@ -561,7 +632,85 @@ fun CloudRenderSettingsCard(
                 }
             }
 
-            // Collapsed advanced repo settings (setup & re-render tucked cleanly away)
+            // Collapsible older render history
+            if (olderJobs.isNotEmpty()) {
+                Surface(
+                    onClick = { showOlderRuns = !showOlderRuns },
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color.Transparent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("toggle_cloud_history"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "পুরোনো ইতিহাস (${olderJobs.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Icon(
+                            if (showOlderRuns) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = "পুরোনো রেন্ডার ইতিহাস খুলুন বা বন্ধ করুন",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (showOlderRuns) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        olderJobs.forEach { oldJob ->
+                            val isOldDone = oldJob.conclusion == "success"
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = ObsidianBg.copy(alpha = 0.7f),
+                                border = BorderStroke(1.dp, StudioBorder),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (oldJob.runNumber > 0) "#${oldJob.runNumber} • ${oldJob.title.ifBlank { "Cloud Render" }}" else oldJob.title.ifBlank { "Cloud Render" },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = oldJob.statusLabelBn,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isOldDone) EmeraldSync else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    if (oldJob.htmlUrl.startsWith("https://")) {
+                                        IconButton(
+                                            onClick = { runCatching { uriHandler.openUri(oldJob.htmlUrl) } },
+                                        ) {
+                                            Icon(
+                                                if (isOldDone) Icons.Rounded.FileDownload else Icons.Rounded.OpenInNew,
+                                                contentDescription = if (isOldDone) "ভিডিও ডাউনলোড পেজ খুলুন" else "GitHub-এ দেখুন",
+                                                tint = if (isOldDone) EmeraldSync else SignalAmber,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsed advanced repo settings (only 1 clear setup/update button)
             HorizontalDivider(color = StudioBorder.copy(alpha = 0.5f))
             Surface(
                 onClick = { showAdvancedRepoOptions = !showAdvancedRepoOptions },
@@ -593,13 +742,13 @@ fun CloudRenderSettingsCard(
             if (showAdvancedRepoOptions) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "এগুলো প্রতিদিন ব্যবহারের দরকার নেই—শুধু নতুন খালি রিপো সেটআপ করতে বা আগের ফাইল দিয়ে আবার রেন্ডার করতে ব্যবহার করুন।",
+                        "এটি প্রতিদিন ব্যবহারের দরকার নেই—শুধু নতুন খালি রিপো সেটআপ করতে বা রেন্ডার স্ক্রিপ্ট আপডেট করতে ১ বার চাপুন।",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedButton(
                         onClick = onAutoSetupRepo,
-                        enabled = settings.isGitHubConfigured && hasGitHubToken,
+                        enabled = settings.isGitHubConfigured && hasGitHubToken && !isDispatchingCloudJob && !isCancellingCloudJob,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, EmeraldSync.copy(alpha = 0.7f)),
                         modifier = Modifier
@@ -609,21 +758,7 @@ fun CloudRenderSettingsCard(
                     ) {
                         Icon(Icons.Rounded.Build, null, tint = EmeraldSync, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("নতুন রিপো অটো সেটআপ করুন (১-ক্লিক)", color = EmeraldSync, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = { onTriggerSceneHtmlRender(null, null) },
-                        enabled = settings.isGitHubConfigured && hasGitHubToken,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, WaveformTeal.copy(alpha = 0.7f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("trigger_repo_render_button"),
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, null, tint = WaveformTeal, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("আগের ফাইল দিয়ে রেন্ডার করুন", color = WaveformTeal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("রিপো সেটআপ / আপডেট করুন (১-ক্লিক)", color = EmeraldSync, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
